@@ -45,7 +45,7 @@ parser.add_argument(
 )
 parser.add_argument("--torque_source", "--torque-source", dest="torque_source", choices=("pd", "solver"), default="pd")
 parser.add_argument(
-    "--torque_noise", "--torque-noise", dest="torque_noise", choices=("none", "default", "high"), default="default",
+    "--torque_noise", "--torque-noise", dest="torque_noise", choices=("none", "low", "default", "high"), default="default",
     help="Torque sensor model preset (estimator/torque.py); only used with --torque-input",
 )
 parser.add_argument(

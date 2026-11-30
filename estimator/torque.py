@@ -41,7 +41,7 @@ from dataclasses import asdict, dataclass
 import torch
 
 TORQUE_SOURCES = ("pd", "solver")
-TORQUE_NOISE_PRESETS = ("none", "default", "high")
+TORQUE_NOISE_PRESETS = ("none", "low", "default", "high")
 
 
 @dataclass(frozen=True)
@@ -63,6 +63,10 @@ def torque_noise_preset(name: str) -> TorqueNoiseCfg:
     name = name.lower()
     if name == "none":
         return TorqueNoiseCfg()
+    if name == "low":
+        # Half the default gain error, white noise and offset, for locating where
+        # the torque benefit disappears between clean and default.
+        return TorqueNoiseCfg(gain_range=0.05, bias_std=0.005, noise_std=0.01, quantization=0.01)
     if name == "default":
         # 10 % gain error, 1 % offset and 2 % white noise relative to the effort
         # limit, 0.01 N m quantization.

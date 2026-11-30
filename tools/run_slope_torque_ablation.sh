@@ -33,14 +33,20 @@ declare -A ARMS=(
   [enc_act]="--action-input"
   [enc_tau]="--torque-input --torque-noise default"
   [enc_tau_clean]="--torque-input --torque-noise none"
+  [enc_tau_low]="--torque-input --torque-noise low"
+  [enc_act_tau]="--action-input --torque-input --torque-noise default"
+  [enc_act_tau_clean]="--action-input --torque-input --torque-noise none"
 )
+ARM_LIST=${ARM_LIST:-"enc enc_act enc_tau enc_tau_clean"}
+# Extra arguments for every arm, e.g. EXTRA_ARGS="--dagger-rounds 20"
+read -r -a USER_EXTRA <<< "${EXTRA_ARGS:-}"
 for seed in $SEEDS; do
-  for arm in enc enc_act enc_tau enc_tau_clean; do
+  for arm in $ARM_LIST; do
     run="${PREFIX}_${arm}_seed${seed}${SUFFIX}"
     echo "=== $run ==="
     # shellcheck disable=SC2086
     python -m jose.train_state_estimator --adapter ppo_walk --task "$TASK" \
       --teacher-checkpoint "$TEACHER" --seed "$seed" --run-name "$run" --headless \
-      ${ARMS[$arm]} ${EXTRA[@]+"${EXTRA[@]}"}
+      ${ARMS[$arm]} ${USER_EXTRA[@]+"${USER_EXTRA[@]}"} ${EXTRA[@]+"${EXTRA[@]}"}
   done
 done

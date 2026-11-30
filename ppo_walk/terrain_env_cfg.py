@@ -372,6 +372,60 @@ class G1WalkSteepSlopeEstimatorPlayEnvCfg(G1WalkSteepSlopePlayEnvCfg):
     observations: EstimatorObservationsCfg = EstimatorObservationsCfg()
 
 
+#: Steep-heavy terrain for estimator training.
+#:
+#: On ``STEEP_SLOPE_TERRAINS_CFG`` the estimators fail mostly above a slope of
+#: 0.3, and robots on those tiles fall early, so the steepest states are the
+#: rarest in DAgger data. This generator oversamples them. 70 % of tiles draw
+#: their slope from 0.3 to 0.5 (16.7 to 26.6 degrees) and 30 % from 0.0 to 0.5,
+#: so gentle slopes and near-flat ground stay in the data. Difficulty is drawn
+#: uniformly per tile, no curriculum. It is for estimator training with the
+#: frozen steep teacher, not for teacher training.
+STEEP_HEAVY_TERRAINS_CFG = TerrainGeneratorCfg(
+    seed=44,
+    size=(8.0, 8.0),
+    border_width=20.0,
+    num_rows=10,
+    num_cols=20,
+    horizontal_scale=0.1,
+    vertical_scale=0.005,
+    slope_threshold=0.75,
+    use_cache=True,
+    curriculum=False,
+    difficulty_range=(0.0, 1.0),
+    sub_terrains={
+        "steep": terrain_gen.HfPyramidSlopedTerrainCfg(
+            proportion=0.35, slope_range=(0.3, 0.5), platform_width=2.0, border_width=0.25
+        ),
+        "steep_inv": terrain_gen.HfInvertedPyramidSlopedTerrainCfg(
+            proportion=0.35, slope_range=(0.3, 0.5), platform_width=2.0, border_width=0.25
+        ),
+        "any": terrain_gen.HfPyramidSlopedTerrainCfg(
+            proportion=0.15, slope_range=(0.0, 0.5), platform_width=2.0, border_width=0.25
+        ),
+        "any_inv": terrain_gen.HfInvertedPyramidSlopedTerrainCfg(
+            proportion=0.15, slope_range=(0.0, 0.5), platform_width=2.0, border_width=0.25
+        ),
+    },
+)
+
+
+@configclass
+class G1WalkSteepHeavyEstimatorEnvCfg(G1WalkSteepSlopeEstimatorEnvCfg):
+    """Estimator training on ``STEEP_HEAVY_TERRAINS_CFG``."""
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.scene.terrain.terrain_generator = STEEP_HEAVY_TERRAINS_CFG
+
+
+@configclass
+class G1WalkSteepHeavyEstimatorPlayEnvCfg(G1WalkSteepSlopeEstimatorPlayEnvCfg):
+    def __post_init__(self):
+        super().__post_init__()
+        self.scene.terrain.terrain_generator = STEEP_HEAVY_TERRAINS_CFG
+
+
 def fixed_slope_terrain_cfg(slope: float) -> TerrainGeneratorCfg:
     """A terrain whose every tile is a pyramid of exactly ``slope``.
 

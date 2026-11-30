@@ -47,6 +47,15 @@ parser.add_argument("--seed", type=int, default=10042)
 parser.add_argument("--output", required=True)
 parser.add_argument("--keep-terrain", dest="keep_terrain", action="store_true",
                     help="Diagnostic: keep the task's terrain but still drop the terrain curriculum term")
+parser.add_argument(
+    "--oracle-perturb", dest="oracle_perturb", nargs="*", default=[],
+    help="Teacher-tolerance diagnostic. Extra oracle runs with a controlled error added to the "
+    "true state, e.g. tilt:2 (constant 2 deg gravity tilt per episode), linvel:0.1 (constant "
+    "0.1 m/s horizontal velocity bias per episode), angvel:0.2 (white noise, rad/s), tiltnoise:2 "
+    "(white tilt noise, deg).",
+)
+parser.add_argument("--oracle-only", dest="oracle_only", action="store_true",
+                    help="Skip the estimator checkpoints (teacher-tolerance runs only)")
 parser.add_argument("--keep-curriculum", dest="keep_curriculum", action="store_true",
                     help="Diagnostic: override the terrain but keep the terrain curriculum term")
 AppLauncher.add_app_launcher_args(parser)
@@ -84,6 +93,64 @@ class _OracleEstimator(torch.nn.Module):
 
     def predict(self, _inputs):
         return self._adapter.estimator_target()
+
+
+def _random_horizontal_unit(count: int, device) -> torch.Tensor:
+    angle = 2.0 * math.pi * torch.rand(count, device=device)
+    return torch.stack((torch.cos(angle), torch.sin(angle), torch.zeros_like(angle)), dim=-1)
+
+
+def _rotate(vectors: torch.Tensor, axes: torch.Tensor, angle_rad: torch.Tensor) -> torch.Tensor:
+    """Rodrigues rotation of each vector about its unit axis."""
+    cos = torch.cos(angle_rad).unsqueeze(-1)
+    sin = torch.sin(angle_rad).unsqueeze(-1)
+    cross = torch.cross(axes, vectors, dim=-1)
+    dot = (axes * vectors).sum(dim=-1, keepdim=True)
+    return vectors * cos + cross * sin + axes * dot * (1.0 - cos)
+
+
+class _PerturbedOracle(_OracleEstimator):
+    """True state plus a controlled error, to measure how much error the teacher
+    tolerates at a given slope. Bias modes draw a new direction per episode."""
+
+    def __init__(self, adapter, mode: str, magnitude: float):
+        super().__init__(adapter)
+        names = tuple(adapter.schema.estimator_target_names)
+        self.mode = mode
+        self.magnitude = magnitude
+        self.grav = [names.index(f"projected_gravity_{a}") for a in "xyz"]
+        self.lin = [names.index(f"base_lin_vel_{a}") for a in "xyz"]
+        self.ang = [names.index(f"base_ang_vel_{a}") for a in "xyz"]
+        self._dir = None
+
+    def _directions(self, count: int, device) -> torch.Tensor:
+        core = self._adapter.core_env
+        if self._dir is None or self._dir.shape[0] != count:
+            self._dir = _random_horizontal_unit(count, device)
+        else:
+            reset = core.episode_length_buf == 0
+            if bool(reset.any()):
+                self._dir[reset] = _random_horizontal_unit(int(reset.sum()), device)
+        return self._dir
+
+    def predict(self, _inputs):
+        target = self._adapter.estimator_target().clone()
+        count, device = target.shape[0], target.device
+        if self.mode == "tilt":
+            axes = self._directions(count, device)
+            angle = torch.full((count,), math.radians(self.magnitude), device=device)
+            target[:, self.grav] = _rotate(target[:, self.grav], axes, angle)
+        elif self.mode == "tiltnoise":
+            axes = _random_horizontal_unit(count, device)
+            angle = math.radians(self.magnitude) * torch.randn(count, device=device)
+            target[:, self.grav] = _rotate(target[:, self.grav], axes, angle)
+        elif self.mode == "linvel":
+            target[:, self.lin] = target[:, self.lin] + self.magnitude * self._directions(count, device)
+        elif self.mode == "angvel":
+            target[:, self.ang] = target[:, self.ang] + self.magnitude * torch.randn_like(target[:, self.ang])
+        else:
+            raise ValueError(f"Unknown perturbation mode {self.mode!r}")
+        return target
 
 
 def _summary(closed: dict | None, grid: dict) -> dict:
@@ -141,7 +208,16 @@ def main(env_cfg, agent_cfg):
     report["results"]["teacher_ground_truth"] = _summary(oracle_closed, teacher_grid)
     print(f"[slope {args_cli.slope}] teacher: {json.dumps(report['results']['teacher_ground_truth'])}", flush=True)
 
-    for path in args_cli.estimator_checkpoints:
+    for spec in args_cli.oracle_perturb:
+        mode, magnitude = spec.split(":")
+        closed = evaluate_estimator_closed_loop(
+            env, base_adapter, teacher_agent, _PerturbedOracle(base_adapter, mode, float(magnitude)), "LSTM", 1,
+            args_cli.eval_episodes, args_cli.max_episode_steps, args_cli.seed,
+        )
+        report["results"][f"oracle_{mode}_{magnitude}"] = _summary(closed, {})
+        print(f"[slope {args_cli.slope}] oracle {spec}: {json.dumps(report['results'][f'oracle_{mode}_{magnitude}'])}", flush=True)
+
+    for path in ([] if args_cli.oracle_only else args_cli.estimator_checkpoints):
         estimator, payload = load_estimator(path, args_cli.device)
         adapter = make_policy_adapter("ppo_walk", env, payload["joint_preset"], **adapter_input_options(payload))
         estimator_type = payload["model_config"]["type"]
