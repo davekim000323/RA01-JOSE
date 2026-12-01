@@ -36,6 +36,12 @@ declare -A ARMS=(
   [enc_tau_low]="--torque-input --torque-noise low"
   [enc_act_tau]="--action-input --torque-input --torque-noise default"
   [enc_act_tau_clean]="--action-input --torque-input --torque-noise none"
+  # Ceiling arms. The pd source is kp (q* - q) - kd qd on the commanded target,
+  # which encoders plus action already determine up to clipping and sub-step
+  # timing. The solver source is the joint force PhysX actually applied,
+  # which carries the load. Noiseless, so this bounds what a current sensor adds.
+  [enc_tau_solver]="--torque-input --torque-source solver --torque-noise none"
+  [enc_act_tau_solver]="--action-input --torque-input --torque-source solver --torque-noise none"
 )
 ARM_LIST=${ARM_LIST:-"enc enc_act enc_tau enc_tau_clean"}
 # Extra arguments for every arm, e.g. EXTRA_ARGS="--dagger-rounds 20"
