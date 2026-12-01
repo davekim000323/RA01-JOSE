@@ -88,6 +88,11 @@ parser.add_argument(
     "--grid-measure-s", type=float, default=4.0,
     help="Locomotion grid: seconds measured per command (ppo_walk only)",
 )
+parser.add_argument(
+    "--round-select", dest="round_select", choices=("tracking", "survival"), default="tracking",
+    help="DAgger round selection for ppo_walk: command tracking first (default), or fewest deaths "
+    "first, for terrain where the estimator still falls (steep slopes)",
+)
 parser.add_argument("--num_envs", "--num-envs", dest="num_envs", type=int, default=256)
 parser.add_argument("--seed", type=int, default=42)
 parser.add_argument("--output_dir", "--output-dir", dest="output_dir", default="logs/jose_g1/estimators")
@@ -325,6 +330,8 @@ def main(env_cfg, agent_cfg):
         would reduce the choice to open-loop estimator RMSE -- a criterion the
         task does not optimise. Command tracking leads there instead.
         """
+        if locomotion and args_cli.round_select == "survival":
+            return (-result["death_rate"], -result["track_error_norm"], -result["rmse"])
         if locomotion:
             return (-result["track_error_norm"], -result["death_rate"], -result["rmse"])
         return (result["episode_length_mean"], -result["death_rate"], -result["rmse"])
