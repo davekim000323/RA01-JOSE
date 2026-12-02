@@ -183,7 +183,7 @@ class _ChannelSwap(torch.nn.Module):
 
 
 def _summary(closed: dict | None, grid: dict) -> dict:
-    keys = tuple(k for k in (closed or {}) if k.startswith(("all_mean_", "death_last", "survive_last", "death_step"))) + (
+    keys = tuple(k for k in (closed or {}) if k.startswith(("all_mean_", "death_last", "survive_last", "death_step", "failure_contexts"))) + (
         "death_rate", "episode_length_mean", "rmse", "target_rmse",
         "tilt_error_deg_mean", "tilt_error_deg_rmse",
     )

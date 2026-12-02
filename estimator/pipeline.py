@@ -176,8 +176,21 @@ class _FailureTrace:
         self.all_n = 0
         self.rows = {"death": [], "survive": []}
         self.death_steps: list[float] = []
+        # Raw per-episode context one window before the end: true projected
+        # gravity x/y (the local slope direction in the body frame while the
+        # robot is upright), the velocity command and the episode step.
+        self.grav = [names.index(f"projected_gravity_{a}") for a in "xy"]
+        self.ctx = torch.zeros((num_envs, window, 5), device=device)
+        self.contexts = {"death": [], "survive": []}
 
-    def push(self, estimate, target, tilt):
+    def push(self, estimate, target, tilt, command=None):
+        ctx = target[:, self.grav]
+        if command is not None:
+            ctx = torch.cat((ctx, command[:, :3]), dim=-1)
+        else:
+            ctx = torch.cat((ctx, torch.zeros_like(target[:, :3])), dim=-1)
+        self.ctx = torch.roll(self.ctx, -1, dims=1)
+        self.ctx[:, -1] = ctx
         error = estimate - target
         lin = error[:, self.lin].norm(dim=-1)
         ang = error[:, self.ang].norm(dim=-1)
@@ -199,13 +212,16 @@ class _FailureTrace:
                 continue
             seg = self.buf[env_id, -n:self.window - skip]
             stats = torch.cat((seg.mean(dim=0), seg.max(dim=0).values)).cpu().tolist()
-            self.rows["death" if dead else "survive"].append(stats)
+            label = "death" if dead else "survive"
+            self.rows[label].append(stats)
+            self.contexts[label].append(self.ctx[env_id, -n].cpu().tolist() + seg[:, 0].cpu().tolist()[:1] + [float(length)])
             if dead:
                 self.death_steps.append(float(length))
 
     def reset(self, ids):
         self.count[ids] = 0
         self.buf[ids] = 0.0
+        self.ctx[ids] = 0.0
 
     def summary(self) -> dict:
         keys = ("tilt_deg", "lin_xy", "ang")
@@ -217,6 +233,10 @@ class _FailureTrace:
             for i, k in enumerate(keys):
                 out[f"{label}_last{self.window}_mean_{k}"] = float(arr[:, i].mean())
                 out[f"{label}_last{self.window}_peak_{k}"] = float(arr[:, 3 + i].mean())
+        out["failure_contexts"] = {
+            "columns": ["true_grav_x", "true_grav_y", "cmd_vx", "cmd_vy", "cmd_wz", "tilt_err_deg_at_start", "episode_step"],
+            **self.contexts,
+        }
         if self.death_steps:
             steps = np.asarray(self.death_steps)
             out["death_step_quartiles"] = [float(q) for q in np.percentile(steps, (25, 50, 75))]
@@ -396,7 +416,8 @@ def evaluate_estimator_closed_loop(
             tilt_error_sum += float(tilt.double().sum())
             tilt_error_sq_sum += float(tilt.double().square().sum())
         if failure is not None:
-            failure.push(estimate, target, tilt)
+            command_term = getattr(getattr(adapter.core_env, "command_manager", None), "get_command", None)
+            failure.push(estimate, target, tilt, command_term("base_velocity") if command_term else None)
         action = adapter.action(teacher_agent, adapter.inject_estimate(observations, estimate))
         driving_observations = observations
         observations, rewards, terminated, truncated, _ = env.step(action)
