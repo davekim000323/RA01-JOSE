@@ -51,6 +51,15 @@ class RolloutDataset:
     targets: torch.Tensor
     frames: torch.Tensor
     teacher_actions: torch.Tensor
+    # The teacher's true policy observation per sample, kept only for the
+    # action-consistency loss (``--action-loss-weight``). None otherwise.
+    policy_obs: torch.Tensor | None = None
+
+    def _fields(self, other: "RolloutDataset") -> list[str]:
+        fields = [name for name in self.__dataclass_fields__ if name != "policy_obs"]
+        if self.policy_obs is not None and other.policy_obs is not None:
+            fields.append("policy_obs")
+        return fields
 
     def append(self, other: "RolloutDataset", max_size: int | None = None) -> "RolloutDataset":
         self_size = len(self.histories)
@@ -58,7 +67,7 @@ class RolloutDataset:
         total_size = self_size + other_size
         if max_size is None or total_size <= max_size:
             return RolloutDataset(
-                *(torch.cat((getattr(self, field), getattr(other, field))) for field in self.__dataclass_fields__)
+                **{field: torch.cat((getattr(self, field), getattr(other, field))) for field in self._fields(other)}
             )
 
         # Do not concatenate the complete datasets before truncating. For a
@@ -66,9 +75,9 @@ class RolloutDataset:
         # indexed result would otherwise coexist and exceed 64 GB of RAM.
         device = self.histories.device
         selected = torch.randperm(total_size, device=device)[:max_size]
-        values = []
+        values = {}
         copy_chunk = 4096
-        for field in self.__dataclass_fields__:
+        for field in self._fields(other):
             first = getattr(self, field)
             second = getattr(other, field)
             if first.shape[1:] != second.shape[1:]:
@@ -84,15 +93,16 @@ class RolloutDataset:
                 if (~from_first).any():
                     destination = torch.arange(start, stop, device=device)[~from_first]
                     output.index_copy_(0, destination, second.index_select(0, source[~from_first] - self_size))
-            values.append(output)
-        return RolloutDataset(*values)
+            values[field] = output
+        return RolloutDataset(**values)
 
     def save(self, path: str | Path, metadata: dict | None = None) -> None:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_name(f".{path.name}.pid{os.getpid()}.tmp")
         try:
-            torch.save({"dataset": self.__dict__, "metadata": metadata or {}}, temporary)
+            data = {k: v for k, v in self.__dict__.items() if v is not None}
+            torch.save({"dataset": data, "metadata": metadata or {}}, temporary)
             os.replace(temporary, path)
         finally:
             if temporary.exists():
@@ -142,7 +152,106 @@ class RolloutDataset:
             targets=self.targets,
             frames=frames,
             teacher_actions=self.teacher_actions,
+            policy_obs=self.policy_obs,
         )
+
+
+def gravity_tilt_error_deg(estimate: torch.Tensor, target: torch.Tensor, schema) -> torch.Tensor | None:
+    """Angle in degrees between estimated and true projected gravity, per sample.
+
+    This is the roll-pitch error the teacher reads, independent of the vector's
+    norm. Returns None for schemas without a projected-gravity target.
+    """
+    names = tuple(getattr(schema, "estimator_target_names", ()))
+    wanted = ("projected_gravity_x", "projected_gravity_y", "projected_gravity_z")
+    if not all(name in names for name in wanted):
+        return None
+    ids = torch.as_tensor([names.index(name) for name in wanted], device=estimate.device)
+    predicted = torch.nn.functional.normalize(estimate.index_select(-1, ids), dim=-1)
+    true = torch.nn.functional.normalize(target.index_select(-1, ids), dim=-1)
+    cosine = (predicted * true).sum(dim=-1).clamp(-1.0, 1.0)
+    return torch.rad2deg(torch.acos(cosine))
+
+
+class _FailureTrace:
+    """Ring buffer of per-env tilt and velocity error for the failure analysis."""
+
+    def __init__(self, num_envs: int, window: int, schema, device):
+        names = tuple(schema.estimator_target_names)
+        self.lin = [names.index(f"base_lin_vel_{a}") for a in "xy"]
+        self.ang = [names.index(f"base_ang_vel_{a}") for a in "xyz"]
+        self.window = window
+        self.buf = torch.zeros((num_envs, window, 3), device=device)
+        self.count = torch.zeros(num_envs, dtype=torch.long, device=device)
+        self.all_sum = torch.zeros(3, dtype=torch.float64)
+        self.all_n = 0
+        self.rows = {"death": [], "survive": []}
+        self.death_steps: list[float] = []
+        # Raw per-episode context one window before the end: true projected
+        # gravity x/y (the local slope direction in the body frame while the
+        # robot is upright), the velocity command and the episode step.
+        self.grav = [names.index(f"projected_gravity_{a}") for a in "xy"]
+        self.ctx = torch.zeros((num_envs, window, 5), device=device)
+        self.contexts = {"death": [], "survive": []}
+
+    def push(self, estimate, target, tilt, command=None):
+        ctx = target[:, self.grav]
+        if command is not None:
+            ctx = torch.cat((ctx, command[:, :3]), dim=-1)
+        else:
+            ctx = torch.cat((ctx, torch.zeros_like(target[:, :3])), dim=-1)
+        self.ctx = torch.roll(self.ctx, -1, dims=1)
+        self.ctx[:, -1] = ctx
+        error = estimate - target
+        lin = error[:, self.lin].norm(dim=-1)
+        ang = error[:, self.ang].norm(dim=-1)
+        tilt = torch.zeros_like(lin) if tilt is None else tilt
+        row = torch.stack((tilt, lin, ang), dim=-1)
+        self.buf = torch.roll(self.buf, -1, dims=1)
+        self.buf[:, -1] = row
+        self.count += 1
+        self.all_sum += row.double().sum(dim=0).cpu()
+        self.all_n += row.shape[0]
+
+    def record(self, ids, died, lengths):
+        for env_id, dead, length in zip(ids.tolist(), died.tolist(), lengths.tolist()):
+            # The last fifth of the window is left out, so the error that the
+            # fall itself causes does not count as the error that caused it.
+            n = int(min(self.count[env_id], self.window))
+            skip = self.window // 5
+            if n <= skip:
+                continue
+            seg = self.buf[env_id, -n:self.window - skip]
+            stats = torch.cat((seg.mean(dim=0), seg.max(dim=0).values)).cpu().tolist()
+            label = "death" if dead else "survive"
+            self.rows[label].append(stats)
+            self.contexts[label].append(self.ctx[env_id, -n].cpu().tolist() + seg[:, 0].cpu().tolist()[:1] + [float(length)])
+            if dead:
+                self.death_steps.append(float(length))
+
+    def reset(self, ids):
+        self.count[ids] = 0
+        self.buf[ids] = 0.0
+        self.ctx[ids] = 0.0
+
+    def summary(self) -> dict:
+        keys = ("tilt_deg", "lin_xy", "ang")
+        out = {f"all_mean_{k}": float(v) for k, v in zip(keys, (self.all_sum / max(self.all_n, 1)).tolist())}
+        for label, rows in self.rows.items():
+            if not rows:
+                continue
+            arr = np.asarray(rows)
+            for i, k in enumerate(keys):
+                out[f"{label}_last{self.window}_mean_{k}"] = float(arr[:, i].mean())
+                out[f"{label}_last{self.window}_peak_{k}"] = float(arr[:, 3 + i].mean())
+        out["failure_contexts"] = {
+            "columns": ["true_grav_x", "true_grav_y", "cmd_vx", "cmd_vy", "cmd_wz", "tilt_err_deg_at_start", "episode_step"],
+            **self.contexts,
+        }
+        if self.death_steps:
+            steps = np.asarray(self.death_steps)
+            out["death_step_quartiles"] = [float(q) for q in np.percentile(steps, (25, 50, 75))]
+        return out
 
 
 class HistoryBuffer:
@@ -169,11 +278,13 @@ def collect_rollout(
     estimator_ratio: float = 0.0,
     action_noise: float = 0.0,
     max_samples: int | None = None,
+    store_policy_obs: bool = False,
 ) -> tuple[RolloutDataset, dict]:
     force_skrl_isaaclab_reset(env)
     observations, _ = env.reset()
     history = HistoryBuffer(observations.shape[0], window, adapter.input_dim, observations.device)
     histories, targets, frames, teacher_actions = [], [], [], []
+    policy_obs: list[torch.Tensor] = []
     deaths = timeouts = 0
     returns = torch.zeros(observations.shape[0], device=observations.device)
     lengths = torch.zeros(observations.shape[0], device=observations.device)
@@ -211,6 +322,8 @@ def collect_rollout(
         targets.append(target[sample_ids].cpu().clone())
         frames.append(frame[sample_ids].cpu().clone())
         teacher_actions.append(teacher_action[sample_ids].cpu().clone())
+        if store_policy_obs:
+            policy_obs.append(observations[sample_ids].cpu().clone())
         observations, rewards, terminated, truncated, _ = env.step(action)
         returns += rewards.flatten()
         lengths += 1
@@ -242,7 +355,10 @@ def collect_rollout(
             if imu_corruptor is not None:
                 imu_corruptor.reset(reset_ids(done))
 
-    dataset = RolloutDataset(*(torch.cat(items) for items in (histories, targets, frames, teacher_actions)))
+    dataset = RolloutDataset(
+        *(torch.cat(items) for items in (histories, targets, frames, teacher_actions)),
+        policy_obs=torch.cat(policy_obs) if store_policy_obs else None,
+    )
     stats = {
         "samples": len(dataset.targets),
         "deaths": deaths,
@@ -270,8 +386,14 @@ def evaluate_estimator_closed_loop(
     episodes: int = 200,
     max_episode_steps: int = 1000,
     seed: int | None = None,
+    failure_window: int = 0,
 ) -> dict:
-    """Evaluate estimator-injected teacher observations over completed episodes."""
+    """Evaluate estimator-injected teacher observations over completed episodes.
+
+    With ``failure_window`` > 0 it also reports the estimate error over the last
+    ``failure_window`` steps before each death, next to the error over all steps,
+    so a failure can be traced to the channel that was wrong when it happened.
+    """
     if episodes <= 0:
         raise ValueError("episodes must be positive")
     if seed is not None:
@@ -287,6 +409,8 @@ def evaluate_estimator_closed_loop(
     deaths = timeouts = 0
     squared_error = torch.zeros(adapter.schema.estimator_target_dim, dtype=torch.float64)
     sample_count = 0
+    tilt_error_sum = 0.0
+    tilt_error_sq_sum = 0.0
     estimator.eval()
     teacher_agent.enable_training_mode(False, apply_to_models=True)
     # Same fidelity metrics every other method reports, so the estimator is not
@@ -295,6 +419,7 @@ def evaluate_estimator_closed_loop(
     # DAgger round -- bit-identical to runs made before these metrics existed.
     metrics = MetricAccumulator()
     previous_action = torch.zeros((observations.shape[0], adapter.schema.action_dim), device=observations.device)
+    failure = _FailureTrace(observations.shape[0], failure_window, adapter.schema, observations.device) if failure_window > 0 else None
     max_steps = max_episode_steps * max(1, (episodes + observations.shape[0] - 1) // observations.shape[0] + 1)
     for _ in range(max_steps):
         frame = adapter.estimator_input()
@@ -304,6 +429,13 @@ def evaluate_estimator_closed_loop(
         estimate = estimator.predict(model_input)
         squared_error += (estimate - target).double().square().sum(dim=0).cpu()
         sample_count += target.shape[0]
+        tilt = gravity_tilt_error_deg(estimate, target, adapter.schema)
+        if tilt is not None:
+            tilt_error_sum += float(tilt.double().sum())
+            tilt_error_sq_sum += float(tilt.double().square().sum())
+        if failure is not None:
+            command_term = getattr(getattr(adapter.core_env, "command_manager", None), "get_command", None)
+            failure.push(estimate, target, tilt, command_term("base_velocity") if command_term else None)
         action = adapter.action(teacher_agent, adapter.inject_estimate(observations, estimate))
         driving_observations = observations
         observations, rewards, terminated, truncated, _ = env.step(action)
@@ -331,6 +463,9 @@ def evaluate_estimator_closed_loop(
             completed_returns.extend(returns[selected].cpu().tolist())
             completed_lengths.extend(lengths[selected].cpu().tolist())
             deaths += int(terminated[selected].sum())
+            if failure is not None:
+                failure.record(selected, terminated.flatten()[selected], lengths[selected])
+                failure.reset(done_ids)
             timeouts += int((truncated[selected] & ~terminated[selected]).sum())
             returns[done_ids] = 0.0
             lengths[done_ids] = 0.0
@@ -356,6 +491,9 @@ def evaluate_estimator_closed_loop(
         "success_rate": 100.0 * timeouts / len(completed_lengths),
         "rmse": float(target_rmse.square().mean().sqrt()),
         "target_rmse": target_rmse.tolist(),
+        "tilt_error_deg_mean": tilt_error_sum / max(sample_count, 1),
+        "tilt_error_deg_rmse": (tilt_error_sq_sum / max(sample_count, 1)) ** 0.5,
+        **(failure.summary() if failure is not None else {}),
         **metrics.mean(),
     }
 
@@ -415,13 +553,14 @@ def evaluate_locomotion_grid(
     history: HistoryBuffer | None = None
     squared_error = torch.zeros(adapter.schema.estimator_target_dim, dtype=torch.float64)
     sample_count = 0
+    tilt_sums = [0.0, 0.0]
 
     if estimator is not None:
         estimator.eval()
     teacher_agent.enable_training_mode(False, apply_to_models=True)
 
     def act(observations):
-        nonlocal history, squared_error, sample_count
+        nonlocal history, squared_error, sample_count, tilt_sums
         if estimator is None:
             return adapter.action(teacher_agent, observations)
         if history is None:
@@ -433,6 +572,10 @@ def evaluate_locomotion_grid(
         estimate = estimator.predict(model_input)
         squared_error += (estimate - target).double().square().sum(dim=0).cpu()
         sample_count += target.shape[0]
+        tilt = gravity_tilt_error_deg(estimate, target, adapter.schema)
+        if tilt is not None:
+            tilt_sums[0] += float(tilt.double().sum())
+            tilt_sums[1] += float(tilt.double().square().sum())
         return adapter.action(teacher_agent, adapter.inject_estimate(observations, estimate))
 
     def on_step(dones):
@@ -456,6 +599,8 @@ def evaluate_locomotion_grid(
         target_rmse = (squared_error / sample_count).sqrt().float()
         metrics["grid_rmse"] = float(target_rmse.square().mean().sqrt())
         metrics["grid_target_rmse"] = target_rmse.tolist()
+        metrics["grid_tilt_error_deg_mean"] = tilt_sums[0] / sample_count
+        metrics["grid_tilt_error_deg_rmse"] = (tilt_sums[1] / sample_count) ** 0.5
     return metrics
 
 
@@ -560,8 +705,17 @@ def _fit_model(
     device: str,
     epoch_callback: Callable[[dict], None] | None = None,
     seed: int = 0,
+    target_weights: torch.Tensor | None = None,
+    extra_loss: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
 ) -> dict:
     model.to(device)
+    weights = None if target_weights is None else target_weights.to(device).float()
+
+    def loss_fn(prediction, target):
+        if weights is None:
+            return nn.functional.mse_loss(prediction, target)
+        return ((prediction - target).square() * weights).sum(dim=-1).mean() / weights.sum()
+
     size = len(targets)
     validation_size = max(1, min(size // 10, 10000))
     # A local generator, not the global RNG. The split and the per-epoch shuffle
@@ -582,10 +736,15 @@ def _fit_model(
         model.train()
         permutation = training_ids[torch.randperm(len(training_ids), generator=generator)]
         train_total = 0.0
+        extra_total = 0.0
         for start in range(0, len(permutation), batch_size):
             ids = permutation[start : start + batch_size]
             prediction = model(inputs[ids].to(device))
-            loss = nn.functional.mse_loss(prediction, targets[ids].to(device))
+            loss = loss_fn(prediction, targets[ids].to(device))
+            if extra_loss is not None:
+                extra = extra_loss(prediction, ids, loss.detach())
+                extra_total += float(extra) * len(ids)
+                loss = loss + extra
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -595,9 +754,11 @@ def _fit_model(
         model.eval()
         with torch.no_grad():
             validation_loss = float(
-                nn.functional.mse_loss(model(inputs[validation_ids].to(device)), targets[validation_ids].to(device))
+                loss_fn(model(inputs[validation_ids].to(device)), targets[validation_ids].to(device))
             )
         row = {"epoch": epoch + 1, "train_mse": train_total / len(training_ids), "validation_mse": validation_loss}
+        if extra_loss is not None:
+            row["train_action_loss"] = extra_total / len(training_ids)
         history.append(row)
         if epoch_callback is not None:
             epoch_callback(row)
@@ -618,6 +779,8 @@ def train_estimator(
     device: str = "cuda:0",
     epoch_callback: Callable[[dict], None] | None = None,
     seed: int = 0,
+    target_weights: torch.Tensor | None = None,
+    action_loss: "ActionConsistencyLoss | None" = None,
 ) -> dict:
     inputs = dataset.frames if estimator_type.upper() == "MLP" else dataset.histories
     estimator.to(inputs.device)
@@ -625,8 +788,66 @@ def train_estimator(
     normalized_targets = estimator.normalized_targets(dataset.targets)
     return _fit_model(
         estimator, inputs, normalized_targets, epochs, batch_size, learning_rate, device,
-        epoch_callback, seed,
+        epoch_callback, seed, target_weights,
+        None if action_loss is None else action_loss.bind(estimator, dataset),
     )
+
+
+class ActionConsistencyLoss:
+    """Estimator loss measured through the frozen teacher.
+
+    The state loss treats a 1 deg tilt error and a 0.02 m/s velocity error by
+    their size in target units. The teacher does not: the channel-swap
+    diagnostic shows its falls come almost entirely from tilt error. This term
+    writes the estimate into the teacher's observation, runs the frozen teacher
+    with gradients enabled, and penalises the change in its action against the
+    same observation carrying the true state. Errors are therefore weighted by
+    the teacher's own sensitivity, J^T J in the linearised view.
+
+    Every history slot of the three estimated terms receives the same value
+    (constant hold) for both the estimate and the truth, so the action
+    difference comes from the estimate error alone.
+    """
+
+    def __init__(self, policy: Callable[[torch.Tensor], torch.Tensor], history_indices, scales, weight: float):
+        self.policy = policy
+        self.history_indices = torch.as_tensor(history_indices, dtype=torch.long)
+        self.scales = torch.as_tensor(scales, dtype=torch.float32)
+        self.weight = float(weight)
+        # Set on the first batch so that weight 1 means the action term starts
+        # equal in size to the state term, then kept fixed for the whole run.
+        self.scale: float | None = None
+
+    def _inject(self, observations: torch.Tensor, state: torch.Tensor) -> torch.Tensor:
+        frames = len(self.history_indices) // state.shape[-1]
+        values = (state * self.scales.to(state.device)).repeat(1, frames)
+        result = observations.clone()
+        result[:, self.history_indices.to(state.device)] = values
+        return result
+
+    def bind(self, estimator: NormalizedEstimator, dataset: "RolloutDataset"):
+        if dataset.policy_obs is None:
+            raise ValueError("The action-consistency loss needs a dataset collected with store_policy_obs=True")
+        policy_obs, raw_targets = dataset.policy_obs, dataset.targets
+
+        def loss(prediction: torch.Tensor, ids: torch.Tensor, state_loss: torch.Tensor) -> torch.Tensor:
+            device = prediction.device
+            estimate = prediction * estimator.output_std + estimator.output_mean
+            observations = policy_obs[ids].to(device)
+            truth = raw_targets[ids].to(device)
+            with torch.no_grad():
+                reference = self.policy(self._inject(observations, truth))
+            action = self.policy(self._inject(observations, estimate))
+            if not action.requires_grad:
+                raise RuntimeError("The teacher policy returned no gradient; it must not run under no_grad")
+            raw = nn.functional.mse_loss(action, reference)
+            if self.scale is None:
+                self.scale = float(state_loss) / max(float(raw.detach()), 1.0e-8)
+                print(f"  action-consistency scale fixed at {self.scale:.4g} "
+                      f"(state {float(state_loss):.4g}, action {float(raw.detach()):.4g})", flush=True)
+            return self.weight * self.scale * raw
+
+        return loss
 
 
 def evaluate_predictions(
@@ -685,6 +906,11 @@ def save_jose_checkpoint(
         # False for every checkpoint written before the JOSE+IMU arm existed;
         # `getattr` is what makes those still loadable.
         "imu_input": getattr(adapter, "use_imu", False),
+        "torque_input": getattr(adapter, "use_torque", False),
+        "torque_source": getattr(adapter, "torque_source", "pd"),
+        "torque_noise": adapter.torque_noise.to_dict() if hasattr(adapter, "torque_noise") else None,
+        "action_input": getattr(adapter, "use_action", False),
+        "foot_normal_input": getattr(adapter, "use_foot_normal", False),
         "velocity_source": "sim_joint_velocity",
         "window": window,
         "model_config": model.config() if hasattr(model, "config") else {"type": model.__class__.__name__},
@@ -721,3 +947,22 @@ def load_estimator(path: str | Path, device: str = "cpu") -> tuple[NormalizedEst
     estimator.load_state_dict(payload["model_state_dict"])
     estimator.eval()
     return estimator, payload
+
+
+def adapter_input_options(payload: dict) -> dict:
+    """Adapter keyword arguments that reproduce a checkpoint's estimator input.
+
+    Checkpoints written before the torque arm lack these keys and resolve to the
+    encoder-only configuration.
+    """
+    from .torque import TorqueNoiseCfg
+
+    noise = payload.get("torque_noise") or {}
+    return {
+        "use_imu": bool(payload.get("imu_input", False)),
+        "use_torque": bool(payload.get("torque_input", False)),
+        "torque_source": payload.get("torque_source", "pd"),
+        "torque_noise": TorqueNoiseCfg(**noise),
+        "use_action": bool(payload.get("action_input", False)),
+        "use_foot_normal": bool(payload.get("foot_normal_input", False)),
+    }

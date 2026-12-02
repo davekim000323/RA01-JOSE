@@ -39,6 +39,23 @@ parser.add_argument("--task", default="Isaac-G1-AMP-Walk-JOSE-Direct-v0")
 parser.add_argument("--agent_cfg_entry_point", "--agent", dest="agent", default="skrl_amp_cfg_entry_point")
 parser.add_argument("--adapter", choices=("amp", "ppo_walk"), default="amp")
 parser.add_argument("--joint_preset", "--joint-preset", dest="joint_preset", choices=("all", "legs", "upper"), default="all")
+parser.add_argument(
+    "--torque_input", "--torque-input", dest="torque_input", action="store_true",
+    help="Append the joint-torque (motor-current proxy) channel to the estimator input",
+)
+parser.add_argument("--torque_source", "--torque-source", dest="torque_source", choices=("pd", "solver"), default="pd")
+parser.add_argument(
+    "--torque_noise", "--torque-noise", dest="torque_noise", choices=("none", "low", "default", "high"), default="default",
+    help="Torque sensor model preset (estimator/torque.py); only used with --torque-input",
+)
+parser.add_argument(
+    "--action_input", "--action-input", dest="action_input", action="store_true",
+    help="Append the last action to the estimator input (control arm for the torque ablation)",
+)
+parser.add_argument(
+    "--foot-normal-input", dest="foot_normal_input", action="store_true",
+    help="Append each sole's normal in the pelvis frame (leg forward kinematics) to the estimator input",
+)
 parser.add_argument("--est_type", "--estimator", dest="estimator", choices=("LSTM", "TCN", "MLP", "HISTORY_MLP"), default="LSTM")
 parser.add_argument(
     "--window", type=int, default=25,
@@ -53,6 +70,18 @@ parser.add_argument("--epochs", type=int, default=50)
 parser.add_argument("--dagger_epochs", "--dagger-epochs", dest="dagger_epochs", type=int, default=10, help="Epochs for each DAgger refit")
 parser.add_argument("--batch_size", "--batch-size", dest="batch_size", type=int, default=1024)
 parser.add_argument("--lr", type=float, default=1.0e-3)
+parser.add_argument(
+    "--action-loss-weight", dest="action_loss_weight", type=float, default=0.0,
+    help="Weight of the action-consistency loss through the frozen teacher (0 = off). "
+    "Penalises the change in the teacher's action caused by the estimate error, so errors "
+    "count by how much the teacher reacts to them (ppo_walk adapter only).",
+)
+parser.add_argument(
+    "--grav-loss-weight", dest="grav_loss_weight", type=float, default=1.0,
+    help="Loss weight on the projected_gravity_x/y targets relative to the other channels "
+    "(1.0 = plain MSE). The channel-swap diagnostic names gravity as the channel whose error "
+    "the teacher cannot absorb on steep slopes.",
+)
 parser.add_argument(
     "--mpjpe-horizon", type=int, default=100,
     help="Steps of teacher-paired rollout used for the MPJPE motion-fidelity metrics. "
@@ -74,6 +103,11 @@ parser.add_argument(
 parser.add_argument(
     "--grid-measure-s", type=float, default=4.0,
     help="Locomotion grid: seconds measured per command (ppo_walk only)",
+)
+parser.add_argument(
+    "--round-select", dest="round_select", choices=("tracking", "survival"), default="tracking",
+    help="DAgger round selection for ppo_walk: command tracking first (default), or fewest deaths "
+    "first, for terrain where the estimator still falls (steep slopes)",
 )
 parser.add_argument("--num_envs", "--num-envs", dest="num_envs", type=int, default=256)
 parser.add_argument("--seed", type=int, default=42)
@@ -99,6 +133,7 @@ from isaaclab_tasks.utils.hydra import hydra_task_config
 import isaaclab_tasks  # noqa: F401
 
 from jose.estimator.adapters import make_policy_adapter
+from jose.estimator.torque import torque_noise_preset
 from jose.estimator.models import build_estimator
 from jose.estimator.pipeline import (
     HistoryBuffer,
@@ -132,14 +167,25 @@ def main(env_cfg, agent_cfg):
         args_cli.device,
         seed=args_cli.seed,
     )
-    adapter = make_policy_adapter(args_cli.adapter, env, args_cli.joint_preset)
+    adapter = make_policy_adapter(
+        args_cli.adapter, env, args_cli.joint_preset,
+        use_torque=args_cli.torque_input,
+        torque_source=args_cli.torque_source,
+        torque_noise=torque_noise_preset(args_cli.torque_noise),
+        use_action=args_cli.action_input,
+        use_foot_normal=args_cli.foot_normal_input,
+    )
+    input_tag = (
+        "enc" + ("+tau" if args_cli.torque_input else "") + ("+act" if args_cli.action_input else "")
+        + ("+fn" if args_cli.foot_normal_input else "")
+    )
     window = 1 if args_cli.estimator == "MLP" else args_cli.window
     estimator = build_estimator(
         args_cli.estimator, adapter.input_dim, adapter.schema.estimator_target_dim,
         args_cli.hidden_size, args_cli.num_layers, tuple(args_cli.tcn_channels), window,
     )
     default_run_name = (
-        f"{args_cli.task}_{args_cli.estimator}_w{window}_{args_cli.joint_preset}_seed{args_cli.seed}_"
+        f"{args_cli.task}_{args_cli.estimator}_w{window}_{args_cli.joint_preset}_{input_tag}_seed{args_cli.seed}_"
         f"{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}"
     )
     run_name = args_cli.run_name or default_run_name
@@ -164,6 +210,7 @@ def main(env_cfg, agent_cfg):
         "estimator": args_cli.estimator,
         "window": window,
         "joint_preset": args_cli.joint_preset,
+        "estimator_input": adapter.input_config(),
         "hidden_size": args_cli.hidden_size,
         "num_layers": args_cli.num_layers,
         "tcn_channels": list(args_cli.tcn_channels),
@@ -173,6 +220,8 @@ def main(env_cfg, agent_cfg):
         "dagger_epochs": args_cli.dagger_epochs,
         "batch_size": args_cli.batch_size,
         "learning_rate": args_cli.lr,
+        "grav_loss_weight": args_cli.grav_loss_weight,
+        "action_loss_weight": args_cli.action_loss_weight,
         "dagger_rounds": args_cli.dagger_rounds,
         "dagger_extra_rounds": args_cli.dagger_extra_rounds,
         "dagger_estimator_ratio_initial": args_cli.dagger_est_ratio,
@@ -214,6 +263,7 @@ def main(env_cfg, agent_cfg):
             window,
             action_noise=noise,
             max_samples=initial_sample_cap,
+            store_policy_obs=args_cli.action_loss_weight > 0.0,
         )
         dataset = batch if dataset is None else dataset.append(batch, args_cli.max_dataset_size)
         collection_duration = time.monotonic() - collection_started
@@ -250,9 +300,40 @@ def main(env_cfg, agent_cfg):
             f"val={row['validation_mse']:.6f}", flush=True,
         )
 
+    target_weights = None
+    if args_cli.grav_loss_weight != 1.0:
+        target_names = tuple(adapter.schema.estimator_target_names)
+        target_weights = torch.tensor([
+            args_cli.grav_loss_weight if name in ("projected_gravity_x", "projected_gravity_y") else 1.0
+            for name in target_names
+        ])
+        print(f"  target_weights={dict(zip(target_names, target_weights.tolist()))}")
+    action_loss = None
+    if args_cli.action_loss_weight > 0.0:
+        if args_cli.adapter != "ppo_walk":
+            raise ValueError("--action-loss-weight is implemented for the ppo_walk adapter only")
+        from tensordict import TensorDict
+        from jose.estimator.pipeline import ActionConsistencyLoss
+        from jose.schema import ppo_walk_history_target_indices, ppo_walk_target_scales
+
+        alg = teacher_agent.runner.alg
+        for module_name in ("policy", "actor", "actor_critic"):
+            module = getattr(alg, module_name, None)
+            if isinstance(module, torch.nn.Module):
+                for parameter in module.parameters():
+                    parameter.requires_grad_(False)
+
+        def teacher_policy(policy_obs):
+            return teacher_agent.policy(TensorDict({"policy": policy_obs}, batch_size=[policy_obs.shape[0]]))
+
+        action_loss = ActionConsistencyLoss(
+            teacher_policy, ppo_walk_history_target_indices(), ppo_walk_target_scales(), args_cli.action_loss_weight,
+        )
+        print(f"  action_loss_weight={args_cli.action_loss_weight}")
     training = train_estimator(
         estimator, dataset, args_cli.estimator, args_cli.epochs, args_cli.batch_size,
-        args_cli.lr, args_cli.device, epoch_logger, seed=args_cli.seed,
+        args_cli.lr, args_cli.device, epoch_logger, seed=args_cli.seed, target_weights=target_weights,
+        action_loss=action_loss,
     )
     epoch_offset += args_cli.epochs
     # Counts optimizer steps, not epochs.
@@ -303,6 +384,8 @@ def main(env_cfg, agent_cfg):
         would reduce the choice to open-loop estimator RMSE -- a criterion the
         task does not optimise. Command tracking leads there instead.
         """
+        if locomotion and args_cli.round_select == "survival":
+            return (-result["death_rate"], -result["track_error_norm"], -result["rmse"])
         if locomotion:
             return (-result["track_error_norm"], -result["death_rate"], -result["rmse"])
         return (result["episode_length_mean"], -result["death_rate"], -result["rmse"])
@@ -357,6 +440,7 @@ def main(env_cfg, agent_cfg):
             ratio,
             action_noise=0.01,
             max_samples=args_cli.max_dataset_size,
+            store_policy_obs=args_cli.action_loss_weight > 0.0,
         )
         collection_duration = time.monotonic() - collection_started
         collection["duration_s"] = collection_duration
@@ -387,6 +471,8 @@ def main(env_cfg, agent_cfg):
             args_cli.device,
             dagger_epoch_logger,
             seed=args_cli.seed * 1000 + round_index,
+            target_weights=target_weights,
+            action_loss=action_loss,
         )
         epoch_offset += args_cli.dagger_epochs
         cumulative_gradient_steps += training["gradient_steps"]

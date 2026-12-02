@@ -293,3 +293,173 @@ class G1WalkSlopeEstimatorEnvCfg(G1WalkSlopeEnvCfg):
 @configclass
 class G1WalkSlopeEstimatorPlayEnvCfg(G1WalkSlopePlayEnvCfg):
     observations: EstimatorObservationsCfg = EstimatorObservationsCfg()
+
+
+# =============================================================================
+# Steep slope
+# =============================================================================
+
+#: Steeper slopes, no flat share and no curriculum.
+#:
+#: The slope teacher trained on ``SLOPE_TERRAINS_CFG`` plateaued at a mean
+#: terrain level near 2.1 of 10, which on that generator is a slope ratio near
+#: 0.1, about 5 to 6 degrees. On terrain that gentle the tilt relative to the
+#: ground and the tilt relative to gravity barely differ, so it cannot test the
+#: torque input. This variant draws every tile's difficulty uniformly from
+#: ``difficulty_range`` instead of letting the curriculum hold robots on easy
+#: rows, and widens the slope range to 0.5 (26.6 degrees). Slope here is
+#: rise over run, as in ``HfPyramidSlopedTerrainCfg``.
+#:
+#: It is meant to fine-tune the converged slope teacher (``--resume``), not to
+#: train from scratch.
+STEEP_SLOPE_RANGE = (0.0, 0.5)
+STEEP_DIFFICULTY_RANGE = (0.2, 1.0)  # slope ratio 0.1 to 0.5, 5.7 to 26.6 degrees
+
+STEEP_SLOPE_TERRAINS_CFG = TerrainGeneratorCfg(
+    seed=43,
+    size=(8.0, 8.0),
+    border_width=20.0,
+    num_rows=10,
+    num_cols=20,
+    horizontal_scale=0.1,
+    vertical_scale=0.005,
+    slope_threshold=0.75,
+    use_cache=True,
+    curriculum=False,
+    difficulty_range=STEEP_DIFFICULTY_RANGE,
+    sub_terrains={
+        "slope": terrain_gen.HfPyramidSlopedTerrainCfg(
+            proportion=0.5, slope_range=STEEP_SLOPE_RANGE, platform_width=2.0, border_width=0.25
+        ),
+        "slope_inv": terrain_gen.HfInvertedPyramidSlopedTerrainCfg(
+            proportion=0.5, slope_range=STEEP_SLOPE_RANGE, platform_width=2.0, border_width=0.25
+        ),
+    },
+)
+
+
+@configclass
+class G1WalkSteepSlopeEnvCfg(G1WalkSlopeEnvCfg):
+    """Blind locomotion over pyramid slopes of 0.1 to 0.5, sampled uniformly."""
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.scene.terrain.terrain_generator = STEEP_SLOPE_TERRAINS_CFG
+        self.scene.terrain.max_init_terrain_level = None
+        # Rows carry random difficulty here, so moving robots between rows
+        # would mean nothing.
+        self.curriculum.terrain_levels = None
+
+
+@configclass
+class G1WalkSteepSlopePlayEnvCfg(G1WalkSteepSlopeEnvCfg):
+    def __post_init__(self):
+        super().__post_init__()
+        self.scene.num_envs = 64
+        self.scene.env_spacing = 2.5
+        self.observations.policy.enable_corruption = False
+        self.events.base_external_force_torque = None
+        self.episode_length_s = 60.0
+
+
+@configclass
+class G1WalkSteepSlopeEstimatorEnvCfg(G1WalkSteepSlopeEnvCfg):
+    observations: EstimatorObservationsCfg = EstimatorObservationsCfg()
+
+
+@configclass
+class G1WalkSteepSlopeEstimatorPlayEnvCfg(G1WalkSteepSlopePlayEnvCfg):
+    observations: EstimatorObservationsCfg = EstimatorObservationsCfg()
+
+
+#: Steep-heavy terrain for estimator training.
+#:
+#: On ``STEEP_SLOPE_TERRAINS_CFG`` the estimators fail mostly above a slope of
+#: 0.3, and robots on those tiles fall early, so the steepest states are the
+#: rarest in DAgger data. This generator oversamples them. 70 % of tiles draw
+#: their slope from 0.3 to 0.5 (16.7 to 26.6 degrees) and 30 % from 0.0 to 0.5,
+#: so gentle slopes and near-flat ground stay in the data. Difficulty is drawn
+#: uniformly per tile, no curriculum. It is for estimator training with the
+#: frozen steep teacher, not for teacher training.
+STEEP_HEAVY_TERRAINS_CFG = TerrainGeneratorCfg(
+    seed=44,
+    size=(8.0, 8.0),
+    border_width=20.0,
+    num_rows=10,
+    num_cols=20,
+    horizontal_scale=0.1,
+    vertical_scale=0.005,
+    slope_threshold=0.75,
+    use_cache=True,
+    curriculum=False,
+    difficulty_range=(0.0, 1.0),
+    sub_terrains={
+        "steep": terrain_gen.HfPyramidSlopedTerrainCfg(
+            proportion=0.35, slope_range=(0.3, 0.5), platform_width=2.0, border_width=0.25
+        ),
+        "steep_inv": terrain_gen.HfInvertedPyramidSlopedTerrainCfg(
+            proportion=0.35, slope_range=(0.3, 0.5), platform_width=2.0, border_width=0.25
+        ),
+        "any": terrain_gen.HfPyramidSlopedTerrainCfg(
+            proportion=0.15, slope_range=(0.0, 0.5), platform_width=2.0, border_width=0.25
+        ),
+        "any_inv": terrain_gen.HfInvertedPyramidSlopedTerrainCfg(
+            proportion=0.15, slope_range=(0.0, 0.5), platform_width=2.0, border_width=0.25
+        ),
+    },
+)
+
+
+@configclass
+class G1WalkSteepHeavyEstimatorEnvCfg(G1WalkSteepSlopeEstimatorEnvCfg):
+    """Estimator training on ``STEEP_HEAVY_TERRAINS_CFG``."""
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.scene.terrain.terrain_generator = STEEP_HEAVY_TERRAINS_CFG
+
+
+@configclass
+class G1WalkSteepHeavyEstimatorPlayEnvCfg(G1WalkSteepSlopeEstimatorPlayEnvCfg):
+    def __post_init__(self):
+        super().__post_init__()
+        self.scene.terrain.terrain_generator = STEEP_HEAVY_TERRAINS_CFG
+
+
+def fixed_slope_terrain_cfg(slope: float) -> TerrainGeneratorCfg:
+    """A terrain whose every tile is a pyramid of exactly ``slope``.
+
+    Used by ``tools/eval_slope_sweep.py`` to measure estimators and the teacher
+    at one slope at a time. Half the tiles are pyramids and half inverted
+    pyramids, so robots walk both up and down. ``slope == 0`` uses the same
+    ``MeshPlaneTerrainCfg`` flat tile as the training terrain.
+
+    The grid is the training terrain's 10 x 20 tiles of 8 m, so the number of
+    robots per tile and the distance to the world border match training. A first
+    version with 4 x 8 tiles put about 8 robots on each tile and degraded both the
+    teacher and the estimators even at slope 0.
+    """
+    if slope <= 0.0:
+        sub_terrains = {"flat": terrain_gen.MeshPlaneTerrainCfg(proportion=1.0)}
+    else:
+        sub_terrains = {
+            "slope": terrain_gen.HfPyramidSlopedTerrainCfg(
+                proportion=0.5, slope_range=(slope, slope), platform_width=2.0, border_width=0.25
+            ),
+            "slope_inv": terrain_gen.HfInvertedPyramidSlopedTerrainCfg(
+                proportion=0.5, slope_range=(slope, slope), platform_width=2.0, border_width=0.25
+            ),
+        }
+    return TerrainGeneratorCfg(
+        seed=42,
+        size=(8.0, 8.0),
+        border_width=20.0,
+        num_rows=10,
+        num_cols=20,
+        horizontal_scale=0.1,
+        vertical_scale=0.005,
+        slope_threshold=0.75,
+        use_cache=True,
+        curriculum=False,
+        sub_terrains=sub_terrains,
+    )
