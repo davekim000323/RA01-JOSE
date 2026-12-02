@@ -51,6 +51,15 @@ class RolloutDataset:
     targets: torch.Tensor
     frames: torch.Tensor
     teacher_actions: torch.Tensor
+    # The teacher's true policy observation per sample, kept only for the
+    # action-consistency loss (``--action-loss-weight``). None otherwise.
+    policy_obs: torch.Tensor | None = None
+
+    def _fields(self, other: "RolloutDataset") -> list[str]:
+        fields = [name for name in self.__dataclass_fields__ if name != "policy_obs"]
+        if self.policy_obs is not None and other.policy_obs is not None:
+            fields.append("policy_obs")
+        return fields
 
     def append(self, other: "RolloutDataset", max_size: int | None = None) -> "RolloutDataset":
         self_size = len(self.histories)
@@ -58,7 +67,7 @@ class RolloutDataset:
         total_size = self_size + other_size
         if max_size is None or total_size <= max_size:
             return RolloutDataset(
-                *(torch.cat((getattr(self, field), getattr(other, field))) for field in self.__dataclass_fields__)
+                **{field: torch.cat((getattr(self, field), getattr(other, field))) for field in self._fields(other)}
             )
 
         # Do not concatenate the complete datasets before truncating. For a
@@ -66,9 +75,9 @@ class RolloutDataset:
         # indexed result would otherwise coexist and exceed 64 GB of RAM.
         device = self.histories.device
         selected = torch.randperm(total_size, device=device)[:max_size]
-        values = []
+        values = {}
         copy_chunk = 4096
-        for field in self.__dataclass_fields__:
+        for field in self._fields(other):
             first = getattr(self, field)
             second = getattr(other, field)
             if first.shape[1:] != second.shape[1:]:
@@ -84,15 +93,16 @@ class RolloutDataset:
                 if (~from_first).any():
                     destination = torch.arange(start, stop, device=device)[~from_first]
                     output.index_copy_(0, destination, second.index_select(0, source[~from_first] - self_size))
-            values.append(output)
-        return RolloutDataset(*values)
+            values[field] = output
+        return RolloutDataset(**values)
 
     def save(self, path: str | Path, metadata: dict | None = None) -> None:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_name(f".{path.name}.pid{os.getpid()}.tmp")
         try:
-            torch.save({"dataset": self.__dict__, "metadata": metadata or {}}, temporary)
+            data = {k: v for k, v in self.__dict__.items() if v is not None}
+            torch.save({"dataset": data, "metadata": metadata or {}}, temporary)
             os.replace(temporary, path)
         finally:
             if temporary.exists():
@@ -142,6 +152,7 @@ class RolloutDataset:
             targets=self.targets,
             frames=frames,
             teacher_actions=self.teacher_actions,
+            policy_obs=self.policy_obs,
         )
 
 
@@ -267,11 +278,13 @@ def collect_rollout(
     estimator_ratio: float = 0.0,
     action_noise: float = 0.0,
     max_samples: int | None = None,
+    store_policy_obs: bool = False,
 ) -> tuple[RolloutDataset, dict]:
     force_skrl_isaaclab_reset(env)
     observations, _ = env.reset()
     history = HistoryBuffer(observations.shape[0], window, adapter.input_dim, observations.device)
     histories, targets, frames, teacher_actions = [], [], [], []
+    policy_obs: list[torch.Tensor] = []
     deaths = timeouts = 0
     returns = torch.zeros(observations.shape[0], device=observations.device)
     lengths = torch.zeros(observations.shape[0], device=observations.device)
@@ -309,6 +322,8 @@ def collect_rollout(
         targets.append(target[sample_ids].cpu().clone())
         frames.append(frame[sample_ids].cpu().clone())
         teacher_actions.append(teacher_action[sample_ids].cpu().clone())
+        if store_policy_obs:
+            policy_obs.append(observations[sample_ids].cpu().clone())
         observations, rewards, terminated, truncated, _ = env.step(action)
         returns += rewards.flatten()
         lengths += 1
@@ -340,7 +355,10 @@ def collect_rollout(
             if imu_corruptor is not None:
                 imu_corruptor.reset(reset_ids(done))
 
-    dataset = RolloutDataset(*(torch.cat(items) for items in (histories, targets, frames, teacher_actions)))
+    dataset = RolloutDataset(
+        *(torch.cat(items) for items in (histories, targets, frames, teacher_actions)),
+        policy_obs=torch.cat(policy_obs) if store_policy_obs else None,
+    )
     stats = {
         "samples": len(dataset.targets),
         "deaths": deaths,
@@ -688,6 +706,7 @@ def _fit_model(
     epoch_callback: Callable[[dict], None] | None = None,
     seed: int = 0,
     target_weights: torch.Tensor | None = None,
+    extra_loss: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
 ) -> dict:
     model.to(device)
     weights = None if target_weights is None else target_weights.to(device).float()
@@ -717,10 +736,15 @@ def _fit_model(
         model.train()
         permutation = training_ids[torch.randperm(len(training_ids), generator=generator)]
         train_total = 0.0
+        extra_total = 0.0
         for start in range(0, len(permutation), batch_size):
             ids = permutation[start : start + batch_size]
             prediction = model(inputs[ids].to(device))
             loss = loss_fn(prediction, targets[ids].to(device))
+            if extra_loss is not None:
+                extra = extra_loss(prediction, ids)
+                extra_total += float(extra) * len(ids)
+                loss = loss + extra
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -733,6 +757,8 @@ def _fit_model(
                 loss_fn(model(inputs[validation_ids].to(device)), targets[validation_ids].to(device))
             )
         row = {"epoch": epoch + 1, "train_mse": train_total / len(training_ids), "validation_mse": validation_loss}
+        if extra_loss is not None:
+            row["train_action_loss"] = extra_total / len(training_ids)
         history.append(row)
         if epoch_callback is not None:
             epoch_callback(row)
@@ -754,6 +780,7 @@ def train_estimator(
     epoch_callback: Callable[[dict], None] | None = None,
     seed: int = 0,
     target_weights: torch.Tensor | None = None,
+    action_loss: "ActionConsistencyLoss | None" = None,
 ) -> dict:
     inputs = dataset.frames if estimator_type.upper() == "MLP" else dataset.histories
     estimator.to(inputs.device)
@@ -762,7 +789,57 @@ def train_estimator(
     return _fit_model(
         estimator, inputs, normalized_targets, epochs, batch_size, learning_rate, device,
         epoch_callback, seed, target_weights,
+        None if action_loss is None else action_loss.bind(estimator, dataset),
     )
+
+
+class ActionConsistencyLoss:
+    """Estimator loss measured through the frozen teacher.
+
+    The state loss treats a 1 deg tilt error and a 0.02 m/s velocity error by
+    their size in target units. The teacher does not: the channel-swap
+    diagnostic shows its falls come almost entirely from tilt error. This term
+    writes the estimate into the teacher's observation, runs the frozen teacher
+    with gradients enabled, and penalises the change in its action against the
+    same observation carrying the true state. Errors are therefore weighted by
+    the teacher's own sensitivity, J^T J in the linearised view.
+
+    Every history slot of the three estimated terms receives the same value
+    (constant hold) for both the estimate and the truth, so the action
+    difference comes from the estimate error alone.
+    """
+
+    def __init__(self, policy: Callable[[torch.Tensor], torch.Tensor], history_indices, scales, weight: float):
+        self.policy = policy
+        self.history_indices = torch.as_tensor(history_indices, dtype=torch.long)
+        self.scales = torch.as_tensor(scales, dtype=torch.float32)
+        self.weight = float(weight)
+
+    def _inject(self, observations: torch.Tensor, state: torch.Tensor) -> torch.Tensor:
+        frames = len(self.history_indices) // state.shape[-1]
+        values = (state * self.scales.to(state.device)).repeat(1, frames)
+        result = observations.clone()
+        result[:, self.history_indices.to(state.device)] = values
+        return result
+
+    def bind(self, estimator: NormalizedEstimator, dataset: "RolloutDataset"):
+        if dataset.policy_obs is None:
+            raise ValueError("The action-consistency loss needs a dataset collected with store_policy_obs=True")
+        policy_obs, raw_targets = dataset.policy_obs, dataset.targets
+
+        def loss(prediction: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
+            device = prediction.device
+            estimate = prediction * estimator.output_std + estimator.output_mean
+            observations = policy_obs[ids].to(device)
+            truth = raw_targets[ids].to(device)
+            with torch.no_grad():
+                reference = self.policy(self._inject(observations, truth))
+            action = self.policy(self._inject(observations, estimate))
+            if not action.requires_grad:
+                raise RuntimeError("The teacher policy returned no gradient; it must not run under no_grad")
+            return self.weight * nn.functional.mse_loss(action, reference)
+
+        return loss
 
 
 def evaluate_predictions(
@@ -825,6 +902,7 @@ def save_jose_checkpoint(
         "torque_source": getattr(adapter, "torque_source", "pd"),
         "torque_noise": adapter.torque_noise.to_dict() if hasattr(adapter, "torque_noise") else None,
         "action_input": getattr(adapter, "use_action", False),
+        "foot_normal_input": getattr(adapter, "use_foot_normal", False),
         "velocity_source": "sim_joint_velocity",
         "window": window,
         "model_config": model.config() if hasattr(model, "config") else {"type": model.__class__.__name__},
@@ -878,4 +956,5 @@ def adapter_input_options(payload: dict) -> dict:
         "torque_source": payload.get("torque_source", "pd"),
         "torque_noise": TorqueNoiseCfg(**noise),
         "use_action": bool(payload.get("action_input", False)),
+        "use_foot_normal": bool(payload.get("foot_normal_input", False)),
     }

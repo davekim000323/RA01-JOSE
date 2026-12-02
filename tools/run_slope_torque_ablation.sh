@@ -42,6 +42,7 @@ declare -A ARMS=(
   # which carries the load. Noiseless, so this bounds what a current sensor adds.
   [enc_tau_solver]="--torque-input --torque-source solver --torque-noise none"
   [enc_act_tau_solver]="--action-input --torque-input --torque-source solver --torque-noise none"
+  [enc_act_tau_solver_fn]="--action-input --torque-input --torque-source solver --torque-noise none --foot-normal-input"
 )
 ARM_LIST=${ARM_LIST:-"enc enc_act enc_tau enc_tau_clean"}
 # Extra arguments for every arm, e.g. EXTRA_ARGS="--dagger-rounds 20"

@@ -42,6 +42,10 @@ class PolicyAdapter(ABC):
     #: body-frame angular velocity and the projected gravity vector, three each.
     IMU_INPUT_DIM = 6
 
+    #: Each foot's sole normal expressed in the pelvis frame, three per foot.
+    FOOT_NORMAL_DIM = 6
+    FOOT_BODY_NAMES = ("left_ankle_roll_link", "right_ankle_roll_link")
+
     def __init__(
         self,
         env,
@@ -51,6 +55,7 @@ class PolicyAdapter(ABC):
         torque_source: str = "pd",
         torque_noise: TorqueNoiseCfg | None = None,
         use_action: bool = False,
+        use_foot_normal: bool = False,
     ):
         self.env = env
         self.core_env = unwrap_direct_env(env)
@@ -62,6 +67,8 @@ class PolicyAdapter(ABC):
         self.torque_source = torque_source
         self.torque_noise = torque_noise or TorqueNoiseCfg()
         self.use_action = bool(use_action)
+        self.use_foot_normal = bool(use_foot_normal)
+        self._foot_ids: list[int] | None = None
         self.torque_sensor = (
             TorqueSensorModel(self.core_env, self.joint_ids, torque_source, self.torque_noise)
             if self.use_torque
@@ -75,6 +82,7 @@ class PolicyAdapter(ABC):
             + (self.IMU_INPUT_DIM if self.use_imu else 0)
             + (len(self.joint_ids) if self.use_torque else 0)
             + (self.schema.action_dim if self.use_action else 0)
+            + (self.FOOT_NORMAL_DIM if self.use_foot_normal else 0)
         )
 
     def input_config(self) -> dict:
@@ -85,6 +93,7 @@ class PolicyAdapter(ABC):
             "torque_source": self.torque_source,
             "torque_noise": self.torque_noise.to_dict(),
             "action_input": self.use_action,
+            "foot_normal_input": self.use_foot_normal,
         }
 
     def _last_action(self) -> torch.Tensor:
@@ -95,6 +104,44 @@ class PolicyAdapter(ABC):
         if actions is None:
             raise RuntimeError("Environment exposes neither action_manager nor actions")
         return actions
+
+    @staticmethod
+    def _rotate_inverse(quat: torch.Tensor, vec: torch.Tensor) -> torch.Tensor:
+        """Rotate ``vec`` by the inverse of unit quaternion ``quat`` (w, x, y, z)."""
+        w, xyz = quat[..., :1], quat[..., 1:]
+        t = 2.0 * torch.cross(xyz, vec, dim=-1)
+        return vec - w * t + torch.cross(xyz, t, dim=-1)
+
+    @staticmethod
+    def _rotate(quat: torch.Tensor, vec: torch.Tensor) -> torch.Tensor:
+        w, xyz = quat[..., :1], quat[..., 1:]
+        t = 2.0 * torch.cross(xyz, vec, dim=-1)
+        return vec + w * t + torch.cross(xyz, t, dim=-1)
+
+    def _foot_normals(self) -> torch.Tensor:
+        """Each sole's normal in the pelvis frame.
+
+        This is pure forward kinematics of the leg chain: the relative rotation
+        between pelvis and foot depends on the joint angles alone, so on hardware
+        it comes from the encoders and the URDF. The simulator's body poses are
+        used here only because they give the same rotation without a separate FK
+        implementation. With the foot flat on the ground it is the ground normal
+        seen from the pelvis. On a slope that normal differs from gravity by the
+        slope angle, which the torque channel has to supply.
+        """
+        robot = self.core_env.robot if hasattr(self.core_env, "robot") else self.core_env.scene["robot"]
+        if self._foot_ids is None:
+            names = list(robot.data.body_names)
+            self._foot_ids = [names.index(name) for name in self.FOOT_BODY_NAMES]
+        root_quat = robot.data.root_quat_w
+        normals = []
+        for body_id in self._foot_ids:
+            foot_quat = robot.data.body_quat_w[:, body_id]
+            up = torch.zeros_like(foot_quat[:, 1:])
+            up[:, 2] = 1.0
+            world = self._rotate(foot_quat, up)
+            normals.append(self._rotate_inverse(root_quat, world))
+        return torch.cat(normals, dim=-1)
 
     def estimator_input(self) -> torch.Tensor:
         # Deliberately use the simulator-provided joint velocity. There is no
@@ -118,6 +165,8 @@ class PolicyAdapter(ABC):
             # the commanded target, so encoder+action separates the information
             # carried by the load from the information carried by the command.
             extras.append(self._last_action().to(joints.dtype))
+        if self.use_foot_normal:
+            extras.append(self._foot_normals().to(joints.dtype))
         if not extras:
             return joints
         return torch.cat((joints, *extras), dim=-1)
@@ -245,6 +294,7 @@ def make_policy_adapter(
     torque_source: str = "pd",
     torque_noise: TorqueNoiseCfg | None = None,
     use_action: bool = False,
+    use_foot_normal: bool = False,
 ) -> PolicyAdapter:
     """Build the adapter for ``kind``.
 
@@ -257,7 +307,7 @@ def make_policy_adapter(
     """
     options = dict(
         use_torque=use_torque, torque_source=torque_source,
-        torque_noise=torque_noise, use_action=use_action,
+        torque_noise=torque_noise, use_action=use_action, use_foot_normal=use_foot_normal,
     )
     kind = kind.lower()
     if kind == "amp":

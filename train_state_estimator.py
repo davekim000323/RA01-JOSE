@@ -52,6 +52,10 @@ parser.add_argument(
     "--action_input", "--action-input", dest="action_input", action="store_true",
     help="Append the last action to the estimator input (control arm for the torque ablation)",
 )
+parser.add_argument(
+    "--foot-normal-input", dest="foot_normal_input", action="store_true",
+    help="Append each sole's normal in the pelvis frame (leg forward kinematics) to the estimator input",
+)
 parser.add_argument("--est_type", "--estimator", dest="estimator", choices=("LSTM", "TCN", "MLP", "HISTORY_MLP"), default="LSTM")
 parser.add_argument(
     "--window", type=int, default=25,
@@ -66,6 +70,12 @@ parser.add_argument("--epochs", type=int, default=50)
 parser.add_argument("--dagger_epochs", "--dagger-epochs", dest="dagger_epochs", type=int, default=10, help="Epochs for each DAgger refit")
 parser.add_argument("--batch_size", "--batch-size", dest="batch_size", type=int, default=1024)
 parser.add_argument("--lr", type=float, default=1.0e-3)
+parser.add_argument(
+    "--action-loss-weight", dest="action_loss_weight", type=float, default=0.0,
+    help="Weight of the action-consistency loss through the frozen teacher (0 = off). "
+    "Penalises the change in the teacher's action caused by the estimate error, so errors "
+    "count by how much the teacher reacts to them (ppo_walk adapter only).",
+)
 parser.add_argument(
     "--grav-loss-weight", dest="grav_loss_weight", type=float, default=1.0,
     help="Loss weight on the projected_gravity_x/y targets relative to the other channels "
@@ -163,8 +173,12 @@ def main(env_cfg, agent_cfg):
         torque_source=args_cli.torque_source,
         torque_noise=torque_noise_preset(args_cli.torque_noise),
         use_action=args_cli.action_input,
+        use_foot_normal=args_cli.foot_normal_input,
     )
-    input_tag = "enc" + ("+tau" if args_cli.torque_input else "") + ("+act" if args_cli.action_input else "")
+    input_tag = (
+        "enc" + ("+tau" if args_cli.torque_input else "") + ("+act" if args_cli.action_input else "")
+        + ("+fn" if args_cli.foot_normal_input else "")
+    )
     window = 1 if args_cli.estimator == "MLP" else args_cli.window
     estimator = build_estimator(
         args_cli.estimator, adapter.input_dim, adapter.schema.estimator_target_dim,
@@ -207,6 +221,7 @@ def main(env_cfg, agent_cfg):
         "batch_size": args_cli.batch_size,
         "learning_rate": args_cli.lr,
         "grav_loss_weight": args_cli.grav_loss_weight,
+        "action_loss_weight": args_cli.action_loss_weight,
         "dagger_rounds": args_cli.dagger_rounds,
         "dagger_extra_rounds": args_cli.dagger_extra_rounds,
         "dagger_estimator_ratio_initial": args_cli.dagger_est_ratio,
@@ -248,6 +263,7 @@ def main(env_cfg, agent_cfg):
             window,
             action_noise=noise,
             max_samples=initial_sample_cap,
+            store_policy_obs=args_cli.action_loss_weight > 0.0,
         )
         dataset = batch if dataset is None else dataset.append(batch, args_cli.max_dataset_size)
         collection_duration = time.monotonic() - collection_started
@@ -292,9 +308,32 @@ def main(env_cfg, agent_cfg):
             for name in target_names
         ])
         print(f"  target_weights={dict(zip(target_names, target_weights.tolist()))}")
+    action_loss = None
+    if args_cli.action_loss_weight > 0.0:
+        if args_cli.adapter != "ppo_walk":
+            raise ValueError("--action-loss-weight is implemented for the ppo_walk adapter only")
+        from tensordict import TensorDict
+        from jose.estimator.pipeline import ActionConsistencyLoss
+        from jose.schema import ppo_walk_history_target_indices, ppo_walk_target_scales
+
+        alg = teacher_agent.runner.alg
+        for module_name in ("policy", "actor", "actor_critic"):
+            module = getattr(alg, module_name, None)
+            if isinstance(module, torch.nn.Module):
+                for parameter in module.parameters():
+                    parameter.requires_grad_(False)
+
+        def teacher_policy(policy_obs):
+            return teacher_agent.policy(TensorDict({"policy": policy_obs}, batch_size=[policy_obs.shape[0]]))
+
+        action_loss = ActionConsistencyLoss(
+            teacher_policy, ppo_walk_history_target_indices(), ppo_walk_target_scales(), args_cli.action_loss_weight,
+        )
+        print(f"  action_loss_weight={args_cli.action_loss_weight}")
     training = train_estimator(
         estimator, dataset, args_cli.estimator, args_cli.epochs, args_cli.batch_size,
         args_cli.lr, args_cli.device, epoch_logger, seed=args_cli.seed, target_weights=target_weights,
+        action_loss=action_loss,
     )
     epoch_offset += args_cli.epochs
     # Counts optimizer steps, not epochs.
@@ -401,6 +440,7 @@ def main(env_cfg, agent_cfg):
             ratio,
             action_noise=0.01,
             max_samples=args_cli.max_dataset_size,
+            store_policy_obs=args_cli.action_loss_weight > 0.0,
         )
         collection_duration = time.monotonic() - collection_started
         collection["duration_s"] = collection_duration
@@ -432,6 +472,7 @@ def main(env_cfg, agent_cfg):
             dagger_epoch_logger,
             seed=args_cli.seed * 1000 + round_index,
             target_weights=target_weights,
+            action_loss=action_loss,
         )
         epoch_offset += args_cli.dagger_epochs
         cumulative_gradient_steps += training["gradient_steps"]
