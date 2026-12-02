@@ -54,6 +54,15 @@ parser.add_argument(
     "0.1 m/s horizontal velocity bias per episode), angvel:0.2 (white noise, rad/s), tiltnoise:2 "
     "(white tilt noise, deg).",
 )
+parser.add_argument(
+    "--swap-true", dest="swap_true", nargs="*", default=[],
+    help="Channel diagnostic. Extra closed-loop runs per estimator with one channel group "
+    "replaced by the true value: grav, linvel, angvel, or a '+' join such as grav+linvel.",
+)
+parser.add_argument("--failure-window", dest="failure_window", type=int, default=0,
+                    help="Report estimate error over the last N steps before each death (0 = off)")
+parser.add_argument("--no-grid", dest="no_grid", action="store_true",
+                    help="Skip the command-grid evaluation of the estimators (faster diagnostics)")
 parser.add_argument("--oracle-only", dest="oracle_only", action="store_true",
                     help="Skip the estimator checkpoints (teacher-tolerance runs only)")
 parser.add_argument("--keep-curriculum", dest="keep_curriculum", action="store_true",
@@ -153,8 +162,28 @@ class _PerturbedOracle(_OracleEstimator):
         return target
 
 
+class _ChannelSwap(torch.nn.Module):
+    """An estimator whose chosen channel groups are replaced by the true state.
+    If swapping one group in brings the death rate to the teacher's, that group
+    is the one the estimator gets wrong."""
+
+    GROUPS = {"grav": "projected_gravity_", "linvel": "base_lin_vel_", "angvel": "base_ang_vel_"}
+
+    def __init__(self, estimator, adapter, groups: str):
+        super().__init__()
+        self.estimator = estimator
+        self._adapter = adapter
+        names = tuple(adapter.schema.estimator_target_names)
+        self.ids = [names.index(self.GROUPS[g] + a) for g in groups.split("+") for a in "xyz"]
+
+    def predict(self, inputs):
+        estimate = self.estimator.predict(inputs).clone()
+        estimate[:, self.ids] = self._adapter.estimator_target()[:, self.ids]
+        return estimate
+
+
 def _summary(closed: dict | None, grid: dict) -> dict:
-    keys = (
+    keys = tuple(k for k in (closed or {}) if k.startswith(("all_mean_", "death_last", "survive_last", "death_step"))) + (
         "death_rate", "episode_length_mean", "rmse", "target_rmse",
         "tilt_error_deg_mean", "tilt_error_deg_rmse",
     )
@@ -204,6 +233,7 @@ def main(env_cfg, agent_cfg):
     oracle_closed = evaluate_estimator_closed_loop(
         env, base_adapter, teacher_agent, _OracleEstimator(base_adapter), "LSTM", 1,
         args_cli.eval_episodes, args_cli.max_episode_steps, args_cli.seed,
+        failure_window=args_cli.failure_window,
     )
     report["results"]["teacher_ground_truth"] = _summary(oracle_closed, teacher_grid)
     print(f"[slope {args_cli.slope}] teacher: {json.dumps(report['results']['teacher_ground_truth'])}", flush=True)
@@ -225,12 +255,23 @@ def main(env_cfg, agent_cfg):
         closed = evaluate_estimator_closed_loop(
             env, adapter, teacher_agent, estimator, estimator_type, window,
             args_cli.eval_episodes, args_cli.max_episode_steps, args_cli.seed,
+            failure_window=args_cli.failure_window,
         )
-        grid = evaluate_locomotion_grid(
+        grid = {} if args_cli.no_grid else evaluate_locomotion_grid(
             env, adapter, teacher_agent, estimator, estimator_type, window,
             settle_s=args_cli.grid_settle_s, measure_s=args_cli.grid_measure_s, seed=args_cli.seed,
         )
         name = Path(path).parent.name
+        if name == "estimators" or Path(path).name != "best_estimator.pt":
+            name = f"{Path(path).parent.name}/{Path(path).stem}"
+        for groups in args_cli.swap_true:
+            swapped = evaluate_estimator_closed_loop(
+                env, adapter, teacher_agent, _ChannelSwap(estimator, adapter, groups), estimator_type, window,
+                args_cli.eval_episodes, args_cli.max_episode_steps, args_cli.seed,
+                failure_window=args_cli.failure_window,
+            )
+            report["results"][f"{name}+true_{groups}"] = _summary(swapped, {})
+            print(f"[slope {args_cli.slope}] {name}+true_{groups}: {json.dumps(report['results'][f'{name}+true_{groups}'])}", flush=True)
         report["results"][name] = {"checkpoint": str(Path(path).resolve()), **adapter.input_config(), **_summary(closed, grid)}
         print(f"[slope {args_cli.slope}] {name}: {json.dumps(report['results'][name])}", flush=True)
 

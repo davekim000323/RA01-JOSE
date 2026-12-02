@@ -162,6 +162,67 @@ def gravity_tilt_error_deg(estimate: torch.Tensor, target: torch.Tensor, schema)
     return torch.rad2deg(torch.acos(cosine))
 
 
+class _FailureTrace:
+    """Ring buffer of per-env tilt and velocity error for the failure analysis."""
+
+    def __init__(self, num_envs: int, window: int, schema, device):
+        names = tuple(schema.estimator_target_names)
+        self.lin = [names.index(f"base_lin_vel_{a}") for a in "xy"]
+        self.ang = [names.index(f"base_ang_vel_{a}") for a in "xyz"]
+        self.window = window
+        self.buf = torch.zeros((num_envs, window, 3), device=device)
+        self.count = torch.zeros(num_envs, dtype=torch.long, device=device)
+        self.all_sum = torch.zeros(3, dtype=torch.float64)
+        self.all_n = 0
+        self.rows = {"death": [], "survive": []}
+        self.death_steps: list[float] = []
+
+    def push(self, estimate, target, tilt):
+        error = estimate - target
+        lin = error[:, self.lin].norm(dim=-1)
+        ang = error[:, self.ang].norm(dim=-1)
+        tilt = torch.zeros_like(lin) if tilt is None else tilt
+        row = torch.stack((tilt, lin, ang), dim=-1)
+        self.buf = torch.roll(self.buf, -1, dims=1)
+        self.buf[:, -1] = row
+        self.count += 1
+        self.all_sum += row.double().sum(dim=0).cpu()
+        self.all_n += row.shape[0]
+
+    def record(self, ids, died, lengths):
+        for env_id, dead, length in zip(ids.tolist(), died.tolist(), lengths.tolist()):
+            # The last fifth of the window is left out, so the error that the
+            # fall itself causes does not count as the error that caused it.
+            n = int(min(self.count[env_id], self.window))
+            skip = self.window // 5
+            if n <= skip:
+                continue
+            seg = self.buf[env_id, -n:self.window - skip]
+            stats = torch.cat((seg.mean(dim=0), seg.max(dim=0).values)).cpu().tolist()
+            self.rows["death" if dead else "survive"].append(stats)
+            if dead:
+                self.death_steps.append(float(length))
+
+    def reset(self, ids):
+        self.count[ids] = 0
+        self.buf[ids] = 0.0
+
+    def summary(self) -> dict:
+        keys = ("tilt_deg", "lin_xy", "ang")
+        out = {f"all_mean_{k}": float(v) for k, v in zip(keys, (self.all_sum / max(self.all_n, 1)).tolist())}
+        for label, rows in self.rows.items():
+            if not rows:
+                continue
+            arr = np.asarray(rows)
+            for i, k in enumerate(keys):
+                out[f"{label}_last{self.window}_mean_{k}"] = float(arr[:, i].mean())
+                out[f"{label}_last{self.window}_peak_{k}"] = float(arr[:, 3 + i].mean())
+        if self.death_steps:
+            steps = np.asarray(self.death_steps)
+            out["death_step_quartiles"] = [float(q) for q in np.percentile(steps, (25, 50, 75))]
+        return out
+
+
 class HistoryBuffer:
     def __init__(self, num_envs: int, window: int, input_dim: int, device: torch.device | str):
         self.values = torch.zeros((num_envs, window, input_dim), device=device)
@@ -287,8 +348,14 @@ def evaluate_estimator_closed_loop(
     episodes: int = 200,
     max_episode_steps: int = 1000,
     seed: int | None = None,
+    failure_window: int = 0,
 ) -> dict:
-    """Evaluate estimator-injected teacher observations over completed episodes."""
+    """Evaluate estimator-injected teacher observations over completed episodes.
+
+    With ``failure_window`` > 0 it also reports the estimate error over the last
+    ``failure_window`` steps before each death, next to the error over all steps,
+    so a failure can be traced to the channel that was wrong when it happened.
+    """
     if episodes <= 0:
         raise ValueError("episodes must be positive")
     if seed is not None:
@@ -314,6 +381,7 @@ def evaluate_estimator_closed_loop(
     # DAgger round -- bit-identical to runs made before these metrics existed.
     metrics = MetricAccumulator()
     previous_action = torch.zeros((observations.shape[0], adapter.schema.action_dim), device=observations.device)
+    failure = _FailureTrace(observations.shape[0], failure_window, adapter.schema, observations.device) if failure_window > 0 else None
     max_steps = max_episode_steps * max(1, (episodes + observations.shape[0] - 1) // observations.shape[0] + 1)
     for _ in range(max_steps):
         frame = adapter.estimator_input()
@@ -327,6 +395,8 @@ def evaluate_estimator_closed_loop(
         if tilt is not None:
             tilt_error_sum += float(tilt.double().sum())
             tilt_error_sq_sum += float(tilt.double().square().sum())
+        if failure is not None:
+            failure.push(estimate, target, tilt)
         action = adapter.action(teacher_agent, adapter.inject_estimate(observations, estimate))
         driving_observations = observations
         observations, rewards, terminated, truncated, _ = env.step(action)
@@ -354,6 +424,9 @@ def evaluate_estimator_closed_loop(
             completed_returns.extend(returns[selected].cpu().tolist())
             completed_lengths.extend(lengths[selected].cpu().tolist())
             deaths += int(terminated[selected].sum())
+            if failure is not None:
+                failure.record(selected, terminated.flatten()[selected], lengths[selected])
+                failure.reset(done_ids)
             timeouts += int((truncated[selected] & ~terminated[selected]).sum())
             returns[done_ids] = 0.0
             lengths[done_ids] = 0.0
@@ -381,6 +454,7 @@ def evaluate_estimator_closed_loop(
         "target_rmse": target_rmse.tolist(),
         "tilt_error_deg_mean": tilt_error_sum / max(sample_count, 1),
         "tilt_error_deg_rmse": (tilt_error_sq_sum / max(sample_count, 1)) ** 0.5,
+        **(failure.summary() if failure is not None else {}),
         **metrics.mean(),
     }
 
