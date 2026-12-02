@@ -666,8 +666,16 @@ def _fit_model(
     device: str,
     epoch_callback: Callable[[dict], None] | None = None,
     seed: int = 0,
+    target_weights: torch.Tensor | None = None,
 ) -> dict:
     model.to(device)
+    weights = None if target_weights is None else target_weights.to(device).float()
+
+    def loss_fn(prediction, target):
+        if weights is None:
+            return nn.functional.mse_loss(prediction, target)
+        return ((prediction - target).square() * weights).sum(dim=-1).mean() / weights.sum()
+
     size = len(targets)
     validation_size = max(1, min(size // 10, 10000))
     # A local generator, not the global RNG. The split and the per-epoch shuffle
@@ -691,7 +699,7 @@ def _fit_model(
         for start in range(0, len(permutation), batch_size):
             ids = permutation[start : start + batch_size]
             prediction = model(inputs[ids].to(device))
-            loss = nn.functional.mse_loss(prediction, targets[ids].to(device))
+            loss = loss_fn(prediction, targets[ids].to(device))
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -701,7 +709,7 @@ def _fit_model(
         model.eval()
         with torch.no_grad():
             validation_loss = float(
-                nn.functional.mse_loss(model(inputs[validation_ids].to(device)), targets[validation_ids].to(device))
+                loss_fn(model(inputs[validation_ids].to(device)), targets[validation_ids].to(device))
             )
         row = {"epoch": epoch + 1, "train_mse": train_total / len(training_ids), "validation_mse": validation_loss}
         history.append(row)
@@ -724,6 +732,7 @@ def train_estimator(
     device: str = "cuda:0",
     epoch_callback: Callable[[dict], None] | None = None,
     seed: int = 0,
+    target_weights: torch.Tensor | None = None,
 ) -> dict:
     inputs = dataset.frames if estimator_type.upper() == "MLP" else dataset.histories
     estimator.to(inputs.device)
@@ -731,7 +740,7 @@ def train_estimator(
     normalized_targets = estimator.normalized_targets(dataset.targets)
     return _fit_model(
         estimator, inputs, normalized_targets, epochs, batch_size, learning_rate, device,
-        epoch_callback, seed,
+        epoch_callback, seed, target_weights,
     )
 
 

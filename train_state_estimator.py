@@ -67,6 +67,12 @@ parser.add_argument("--dagger_epochs", "--dagger-epochs", dest="dagger_epochs", 
 parser.add_argument("--batch_size", "--batch-size", dest="batch_size", type=int, default=1024)
 parser.add_argument("--lr", type=float, default=1.0e-3)
 parser.add_argument(
+    "--grav-loss-weight", dest="grav_loss_weight", type=float, default=1.0,
+    help="Loss weight on the projected_gravity_x/y targets relative to the other channels "
+    "(1.0 = plain MSE). The channel-swap diagnostic names gravity as the channel whose error "
+    "the teacher cannot absorb on steep slopes.",
+)
+parser.add_argument(
     "--mpjpe-horizon", type=int, default=100,
     help="Steps of teacher-paired rollout used for the MPJPE motion-fidelity metrics. "
     "Bounded because the two trajectories diverge chaotically once the policies differ.",
@@ -200,6 +206,7 @@ def main(env_cfg, agent_cfg):
         "dagger_epochs": args_cli.dagger_epochs,
         "batch_size": args_cli.batch_size,
         "learning_rate": args_cli.lr,
+        "grav_loss_weight": args_cli.grav_loss_weight,
         "dagger_rounds": args_cli.dagger_rounds,
         "dagger_extra_rounds": args_cli.dagger_extra_rounds,
         "dagger_estimator_ratio_initial": args_cli.dagger_est_ratio,
@@ -277,9 +284,17 @@ def main(env_cfg, agent_cfg):
             f"val={row['validation_mse']:.6f}", flush=True,
         )
 
+    target_weights = None
+    if args_cli.grav_loss_weight != 1.0:
+        target_names = tuple(adapter.schema.estimator_target_names)
+        target_weights = torch.tensor([
+            args_cli.grav_loss_weight if name in ("projected_gravity_x", "projected_gravity_y") else 1.0
+            for name in target_names
+        ])
+        print(f"  target_weights={dict(zip(target_names, target_weights.tolist()))}")
     training = train_estimator(
         estimator, dataset, args_cli.estimator, args_cli.epochs, args_cli.batch_size,
-        args_cli.lr, args_cli.device, epoch_logger, seed=args_cli.seed,
+        args_cli.lr, args_cli.device, epoch_logger, seed=args_cli.seed, target_weights=target_weights,
     )
     epoch_offset += args_cli.epochs
     # Counts optimizer steps, not epochs.
@@ -416,6 +431,7 @@ def main(env_cfg, agent_cfg):
             args_cli.device,
             dagger_epoch_logger,
             seed=args_cli.seed * 1000 + round_index,
+            target_weights=target_weights,
         )
         epoch_offset += args_cli.dagger_epochs
         cumulative_gradient_steps += training["gradient_steps"]
