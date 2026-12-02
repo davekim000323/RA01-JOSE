@@ -706,7 +706,7 @@ def _fit_model(
     epoch_callback: Callable[[dict], None] | None = None,
     seed: int = 0,
     target_weights: torch.Tensor | None = None,
-    extra_loss: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
+    extra_loss: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
 ) -> dict:
     model.to(device)
     weights = None if target_weights is None else target_weights.to(device).float()
@@ -742,7 +742,7 @@ def _fit_model(
             prediction = model(inputs[ids].to(device))
             loss = loss_fn(prediction, targets[ids].to(device))
             if extra_loss is not None:
-                extra = extra_loss(prediction, ids)
+                extra = extra_loss(prediction, ids, loss.detach())
                 extra_total += float(extra) * len(ids)
                 loss = loss + extra
             optimizer.zero_grad(set_to_none=True)
@@ -814,6 +814,9 @@ class ActionConsistencyLoss:
         self.history_indices = torch.as_tensor(history_indices, dtype=torch.long)
         self.scales = torch.as_tensor(scales, dtype=torch.float32)
         self.weight = float(weight)
+        # Set on the first batch so that weight 1 means the action term starts
+        # equal in size to the state term, then kept fixed for the whole run.
+        self.scale: float | None = None
 
     def _inject(self, observations: torch.Tensor, state: torch.Tensor) -> torch.Tensor:
         frames = len(self.history_indices) // state.shape[-1]
@@ -827,7 +830,7 @@ class ActionConsistencyLoss:
             raise ValueError("The action-consistency loss needs a dataset collected with store_policy_obs=True")
         policy_obs, raw_targets = dataset.policy_obs, dataset.targets
 
-        def loss(prediction: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
+        def loss(prediction: torch.Tensor, ids: torch.Tensor, state_loss: torch.Tensor) -> torch.Tensor:
             device = prediction.device
             estimate = prediction * estimator.output_std + estimator.output_mean
             observations = policy_obs[ids].to(device)
@@ -837,7 +840,12 @@ class ActionConsistencyLoss:
             action = self.policy(self._inject(observations, estimate))
             if not action.requires_grad:
                 raise RuntimeError("The teacher policy returned no gradient; it must not run under no_grad")
-            return self.weight * nn.functional.mse_loss(action, reference)
+            raw = nn.functional.mse_loss(action, reference)
+            if self.scale is None:
+                self.scale = float(state_loss) / max(float(raw.detach()), 1.0e-8)
+                print(f"  action-consistency scale fixed at {self.scale:.4g} "
+                      f"(state {float(state_loss):.4g}, action {float(raw.detach()):.4g})", flush=True)
+            return self.weight * self.scale * raw
 
         return loss
 
