@@ -1,4 +1,15 @@
-# JOSE: Reconstructing Privileged State from Joint History for Humanoid Motion Control
+<p align="center"><img src=".github/banner.svg" width="100%" alt="RA01 JOSE"></p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/status-active-4338ca?style=flat-square&labelColor=24292f" alt="status active">
+  <img src="https://img.shields.io/badge/Isaac%20Lab-4338ca?style=flat-square" alt="Isaac Lab">
+  <img src="https://img.shields.io/badge/PyTorch-4338ca?style=flat-square" alt="PyTorch">
+  <img src="https://img.shields.io/badge/Unitree%20G1-4338ca?style=flat-square" alt="Unitree G1">
+</p>
+
+> Code for the paper *JOSE, Reconstructing Privileged State from Joint History for Humanoid Motion Control*.
+
+## Overview
 
 JOSE trains a Unitree G1 (29 DOF) teacher policy on privileged simulator state,
 then trains an estimator that reconstructs that state from a short history of
@@ -40,7 +51,9 @@ the teacher's rollouts makes small errors, those errors push the robot into stat
 the dataset never covered, and there the errors grow. DAgger collects exactly those
 states and adds them to the dataset.
 
-## Requirements
+## Setup
+
+### Requirements
 
 | Requirement | Version |
 |---|---|
@@ -53,7 +66,7 @@ states and adds them to the dataset.
 The code was developed with Isaac Sim 5.1.0, `isaaclab` 0.54.4, `torch` 2.7.0+cu128,
 `rsl-rl-lib` 5.0.1 and `skrl` 2.1.0.
 
-## Installation
+### Installation
 
 Install [Isaac Lab](https://isaac-sim.github.io/IsaacLab/main/source/setup/quickstart.html)
 first. Then install this package into the same environment:
@@ -74,7 +87,7 @@ python -c "import jose, gymnasium as gym; print([k for k in gym.registry if 'JOS
 The robot asset (`usd/`) and the reference motions (`motions/`) are bundled, so
 no further download is needed.
 
-## Tasks
+### Tasks
 
 | Task ID | Teacher | Trainer |
 |---|---|---|
@@ -92,9 +105,9 @@ observation so that JOSE has a slot to write its estimate into. Otherwise it is
 identical to the base task. Train the teacher on the base task, then train and
 run JOSE on the `-Estimator-` twin. The AMP tasks need no twin.
 
-## 1. Train a teacher
+### 1. Train a teacher
 
-### AMP teachers (walk, jump, dance)
+#### AMP teachers (walk, jump, dance)
 
 ```bash
 python -m jose.train --task Isaac-G1-AMP-Walk-JOSE-Direct-v0 --algorithm AMP --headless
@@ -116,7 +129,7 @@ python -m jose.play --task Isaac-G1-AMP-Walk-JOSE-Direct-v0 --algorithm AMP \
 Add `--video --video_length 600 --headless` to record a clip instead of opening
 the viewer.
 
-### Velocity-tracking PPO walk
+#### Velocity-tracking PPO walk
 
 The task is ported from [unitree_rl_lab](https://github.com/unitreerobotics/unitree_rl_lab).
 The reward set, the command sampler and the terrain differ from upstream, because
@@ -158,7 +171,7 @@ The recipe marches in place when commanded to stand. Expect the check
 `zero command does not lift feet repeatedly` to fail; the other five checks
 should pass.
 
-### Terrain variants
+#### Terrain variants
 
 The terrain variants use the same recipe and the same budget. Only the task ID
 changes:
@@ -182,7 +195,7 @@ the estimator interface does not change. The slope variant's height scanner feed
 only the reward and the fall check, never the policy. Evaluate and play these
 teachers with the commands above; only `--task` changes.
 
-## 2. Train JOSE
+### 2. Train JOSE
 
 `train_state_estimator.py` freezes a teacher, collects rollouts and fits the
 estimator. It then runs 10 DAgger rounds. In each round it rolls out with the
@@ -241,7 +254,7 @@ python -m jose.train_state_estimator --adapter ppo_walk \
   --eval-episodes 2 --max-episode-steps 50 --run-name smoke --headless
 ```
 
-## 3. Run the teacher with JOSE in the loop
+### 3. Run the teacher with JOSE in the loop
 
 `play_teacher_with_estimator.py` runs the teacher on JOSE's estimate in place of
 the privileged state:
@@ -263,7 +276,7 @@ Useful options:
 - `--csv-output` writes the actions and estimates for every step.
 - `--real-time` runs at wall-clock speed.
 
-## Project layout
+## Layout
 
 ```text
 jose-humanoid/
@@ -285,7 +298,13 @@ jose-humanoid/
 └── assets/                               # README figures
 ```
 
-## License and attribution
+## Status
+
+Active. The workshop version was presented at Humanoids 2026 workshops.
+
+## Credits
+
+Dave (Hyeonjung) Kim, UCLA.
 
 This repository builds on [Isaac Lab](https://github.com/isaac-sim/IsaacLab)
 (BSD-3-Clause); see [LICENSE](LICENSE).
@@ -297,3 +316,7 @@ see [usd/README.md](usd/README.md).
 The velocity-tracking walk task in `ppo_walk/` is ported from
 [unitreerobotics/unitree_rl_lab](https://github.com/unitreerobotics/unitree_rl_lab)
 (Apache-2.0). Ported files carry a header that names the source.
+
+---
+
+<sub>RA01 · Research, AI · Dave (Hyeonjung) Kim · <a href="https://davekim000323.github.io">davekim000323.github.io</a></sub>
