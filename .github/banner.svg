@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="320" viewBox="0 0 1280 320" role="img" aria-label="RA01 JOSE">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0d1230"/>
+      <stop offset="1" stop-color="#28306e"/>
+    </linearGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M32 0H0V32" fill="none" stroke="#a5b4fc" stroke-opacity="0.07" stroke-width="1"/>
+    </pattern>
+  </defs>
+  <rect width="1280" height="320" rx="16" fill="url(#bg)"/>
+  <rect width="1280" height="320" rx="16" fill="url(#grid)"/>
+  <text x="1232" y="262" text-anchor="end" font-family="SFMono-Regular, Consolas, 'Liberation Mono', Menlo, monospace" font-size="210" font-weight="700" fill="none" stroke="#a5b4fc" stroke-opacity="0.22" stroke-width="2">RA01</text>
+  <text x="64" y="86" font-family="SFMono-Regular, Consolas, 'Liberation Mono', Menlo, monospace" font-size="20" letter-spacing="3" fill="#a5b4fc">RA01  ·  RESEARCH  ·  AI</text>
+  <text x="62" y="170" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="68" font-weight="700" fill="#ffffff">JOSE</text>
+  <text x="64" y="218" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="26" fill="#ffffff" fill-opacity="0.82">Joint-only state estimation for humanoid motion control</text>
+  <rect x="64" y="252" width="72" height="4" rx="2" fill="#a5b4fc"/>
+  <text x="64" y="290" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="17" fill="#ffffff" fill-opacity="0.6">Dave Kim  ·  UCLA Mechanical and Aerospace Engineering</text>
+</svg>
