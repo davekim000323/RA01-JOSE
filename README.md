@@ -1,13 +1,8 @@
 <p align="center"><img src=".github/banner.svg" width="100%" alt="RA01 JOSE"></p>
 
-<p align="center">
-  <img src="https://img.shields.io/badge/status-active-4338ca?style=flat-square&labelColor=24292f" alt="status active">
-  <img src="https://img.shields.io/badge/Isaac%20Lab-4338ca?style=flat-square" alt="Isaac Lab">
-  <img src="https://img.shields.io/badge/PyTorch-4338ca?style=flat-square" alt="PyTorch">
-  <img src="https://img.shields.io/badge/Unitree%20G1-4338ca?style=flat-square" alt="Unitree G1">
-</p>
+Code for *JOSE, Reconstructing Privileged State from Joint History for Humanoid Motion Control*. A frozen teacher policy runs without an IMU, on state recovered from joint encoders alone.
 
-> Code for the paper *JOSE, Reconstructing Privileged State from Joint History for Humanoid Motion Control*.
+<sub><b>Active</b> &nbsp;·&nbsp; Python, Isaac Lab, PyTorch, Unitree G1 &nbsp;·&nbsp; UCLA</sub>
 
 ## Overview
 
@@ -15,14 +10,6 @@ JOSE trains a Unitree G1 (29 DOF) teacher policy on privileged simulator state,
 then trains an estimator that reconstructs that state from a short history of
 joint encoders alone. At deployment the estimate replaces the privileged
 observation and the teacher runs unchanged.
-
-![Frozen teacher policies driven by JOSE](assets/teaser.png)
-
-*Four G1 teachers from this repository: (a) AMP walk, (b) AMP dance, (c) AMP jump
-and (d) velocity-command locomotion. In each panel, the left strip shows the teacher
-acting on ground-truth privileged observations. The right strip shows the same
-teacher with those observations replaced by JOSE's estimate, which is computed from
-joint-encoder history alone, without an IMU.*
 
 This repository contains:
 
@@ -32,7 +19,7 @@ This repository contains:
   trained with DAgger.
 - **A teacher rollout with JOSE in the loop**.
 
-## Method overview
+## Approach
 
 ![Training and deployment with JOSE](assets/framework.png)
 
@@ -50,6 +37,18 @@ Training on its own rollouts is the point of phase 2(b). An estimator fitted onl
 the teacher's rollouts makes small errors, those errors push the robot into states
 the dataset never covered, and there the errors grow. DAgger collects exactly those
 states and adds them to the dataset.
+
+## Results
+
+![Frozen teacher policies driven by JOSE](assets/teaser.png)
+
+*Four G1 teachers from this repository: (a) AMP walk, (b) AMP dance, (c) AMP jump
+and (d) velocity-command locomotion. In each panel, the left strip shows the teacher
+acting on ground-truth privileged observations. The right strip shows the same
+teacher with those observations replaced by JOSE's estimate, which is computed from
+joint-encoder history alone, without an IMU.*
+
+The workshop version was presented at Humanoids 2026 workshops.
 
 ## Setup
 
@@ -298,10 +297,6 @@ jose-humanoid/
 └── assets/                               # README figures
 ```
 
-## Status
-
-Active. The workshop version was presented at Humanoids 2026 workshops.
-
 ## Credits
 
 Dave (Hyeonjung) Kim, UCLA.
@@ -319,4 +314,4 @@ The velocity-tracking walk task in `ppo_walk/` is ported from
 
 ---
 
-<sub>RA01 · Research, AI · Dave (Hyeonjung) Kim · <a href="https://davekim000323.github.io">davekim000323.github.io</a></sub>
+<sub>RA01 · Research · Dave (Hyeonjung) Kim · <a href="https://davekim000323.github.io">davekim000323.github.io</a></sub>
