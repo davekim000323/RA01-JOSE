@@ -21,7 +21,7 @@ This repository contains:
 
 ## Approach
 
-![Training and deployment with JOSE](assets/framework.png)
+![Training and deployment with JOSE](docs/media/framework.png)
 
 JOSE is trained in two phases and then deployed with the teacher frozen. Each
 stage maps to one script in this repository.
@@ -40,7 +40,7 @@ states and adds them to the dataset.
 
 ## Results
 
-![Frozen teacher policies driven by JOSE](assets/teaser.png)
+![Frozen teacher policies driven by JOSE](docs/media/teaser.png)
 
 *Four G1 teachers from this repository: (a) AMP walk, (b) AMP dance, (c) AMP jump
 and (d) velocity-command locomotion. In each panel, the left strip shows the teacher
@@ -294,8 +294,10 @@ jose-humanoid/
 ├── tools/                                # rollout diagnostics
 ├── motions/                              # reference motions and loader
 ├── usd/                                  # G1 29-DOF asset
-└── assets/                               # README figures
+└── docs/media/                           # README figures
 ```
+
+`assets/` holds weights and downloaded data, `ext/` third-party clones and `runs/` outputs. All three are gitignored in every project repo.
 
 ## Credits
 

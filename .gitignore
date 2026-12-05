@@ -1,5 +1,13 @@
-**/__pycache__/
+# shared by every project repo
+__pycache__/
 *.py[cod]
+.venv/
+.DS_Store
+assets/
+ext/
+runs/
+
+# this project
 *.egg-info/
 build/
 .pytest_cache/
