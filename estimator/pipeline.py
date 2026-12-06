@@ -421,6 +421,12 @@ def evaluate_estimator_closed_loop(
     previous_action = torch.zeros((observations.shape[0], adapter.schema.action_dim), device=observations.device)
     failure = _FailureTrace(observations.shape[0], failure_window, adapter.schema, observations.device) if failure_window > 0 else None
     max_steps = max_episode_steps * max(1, (episodes + observations.shape[0] - 1) // observations.shape[0] + 1)
+    # Manipulation task metric (box carry, gripper lift). Envs without ``task_success`` skip all of this.
+    task_success = getattr(adapter.core_env, "task_success", None)
+    delivered_steps = torch.zeros_like(returns)
+    ever_delivered = torch.zeros_like(returns, dtype=torch.bool)
+    completed_delivered: list[bool] = []
+    completed_delivered_frac: list[float] = []
     for _ in range(max_steps):
         frame = adapter.estimator_input()
         target = adapter.estimator_target()
@@ -438,6 +444,11 @@ def evaluate_estimator_closed_loop(
             failure.push(estimate, target, tilt, command_term("base_velocity") if command_term else None)
         action = adapter.action(teacher_agent, adapter.inject_estimate(observations, estimate))
         driving_observations = observations
+        if task_success is not None:
+            # Read before the step: auto-reset overwrites the box state of envs that finish.
+            delivered_now = task_success().flatten().to(delivered_steps.dtype)
+            delivered_steps += delivered_now
+            ever_delivered |= delivered_now > 0.5
         observations, rewards, terminated, truncated, _ = env.step(action)
         returns += rewards.flatten()
         lengths += 1
@@ -462,6 +473,13 @@ def evaluate_estimator_closed_loop(
             selected = done_ids[:remaining]
             completed_returns.extend(returns[selected].cpu().tolist())
             completed_lengths.extend(lengths[selected].cpu().tolist())
+            if task_success is not None:
+                completed_delivered.extend(ever_delivered[selected].cpu().tolist())
+                completed_delivered_frac.extend(
+                    (delivered_steps[selected] / lengths[selected].clamp(min=1)).cpu().tolist()
+                )
+                delivered_steps[done_ids] = 0.0
+                ever_delivered[done_ids] = False
             deaths += int(terminated[selected].sum())
             if failure is not None:
                 failure.record(selected, terminated.flatten()[selected], lengths[selected])
@@ -495,6 +513,14 @@ def evaluate_estimator_closed_loop(
         "tilt_error_deg_rmse": (tilt_error_sq_sum / max(sample_count, 1)) ** 0.5,
         **(failure.summary() if failure is not None else {}),
         **metrics.mean(),
+        **(
+            {
+                "delivery_rate": 100.0 * sum(completed_delivered) / max(len(completed_delivered), 1),
+                "delivered_time_frac": float(np.mean(completed_delivered_frac)) if completed_delivered_frac else 0.0,
+            }
+            if task_success is not None
+            else {}
+        ),
     }
 
 
