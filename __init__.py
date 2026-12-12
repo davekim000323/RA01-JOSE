@@ -69,3 +69,4 @@ gym.register(
 # imported. Those modules import gymnasium only, so this is safe before
 # ``AppLauncher``.
 from . import ppo_walk  # noqa: E402,F401
+from . import embodiments  # noqa: E402,F401

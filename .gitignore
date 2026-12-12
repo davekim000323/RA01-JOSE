@@ -5,3 +5,12 @@ build/
 .pytest_cache/
 logs/
 outputs/
+*.cmd
+*.cmd.bak
+*.ps1
+*.log
+*.start
+teacher_eval*.json
+zz_old_chains/
+zz_empty_tmp
+zz_test

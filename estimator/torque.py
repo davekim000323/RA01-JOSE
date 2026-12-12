@@ -28,6 +28,9 @@ Two torque sources are available.
   ``kp (q* - q) - kd qd`` evaluated on the commanded target, clipped to the
   effort limit. This matches what a position-controlled motor driver commands,
   which is what its current tracks.
+* ``pd_now`` recomputes that PD law at read time from the current joint state
+  (end of the physics step) and the last command. On the steep teacher it is
+  0.58 N m RMS from the solver force at 22 deg, against 1.07 for applied_torque.
 * ``solver`` reads the generalized joint forces PhysX actually applied,
   ``root_physx_view.get_dof_projected_joint_forces()``. This includes the
   implicit-drive solve and is closer to a true torque sensor. It is used only
@@ -40,7 +43,7 @@ from dataclasses import asdict, dataclass
 
 import torch
 
-TORQUE_SOURCES = ("pd", "solver")
+TORQUE_SOURCES = ("pd", "solver", "pd_now")
 TORQUE_NOISE_PRESETS = ("none", "low", "default", "high")
 
 
@@ -94,6 +97,14 @@ def read_joint_torque(core_env, source: str = "pd") -> torch.Tensor:
             if value is not None:
                 return value
         raise RuntimeError("Articulation exposes neither applied_torque nor computed_torque")
+    if source == "pd_now":
+        # PD law recomputed at read time from the current state and the last command:
+        # kp (q* - q) - kd qd, clipped to the effort limit. This is what a real robot can
+        # compute from its joint readings (LowState) and the command it sent.
+        data = robot.data
+        tau = data.joint_stiffness * (data.joint_pos_target - data.joint_pos) - data.joint_damping * data.joint_vel
+        limit = _effort_limits(data, tau.shape[-1], tau.device, tau.dtype)
+        return torch.maximum(torch.minimum(tau, limit), -limit)
     if source == "solver":
         view = getattr(robot, "root_physx_view", None)
         getter = getattr(view, "get_dof_projected_joint_forces", None)

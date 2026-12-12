@@ -46,6 +46,9 @@ class PolicyAdapter(ABC):
     FOOT_NORMAL_DIM = 6
     FOOT_BODY_NAMES = ("left_ankle_roll_link", "right_ankle_roll_link")
 
+    #: Velocity command (vx, vy, wz) for command-conditioned distillation students.
+    COMMAND_INPUT_DIM = 3
+
     def __init__(
         self,
         env,
@@ -56,6 +59,7 @@ class PolicyAdapter(ABC):
         torque_noise: TorqueNoiseCfg | None = None,
         use_action: bool = False,
         use_foot_normal: bool = False,
+        use_command: bool = False,
     ):
         self.env = env
         self.core_env = unwrap_direct_env(env)
@@ -68,6 +72,7 @@ class PolicyAdapter(ABC):
         self.torque_noise = torque_noise or TorqueNoiseCfg()
         self.use_action = bool(use_action)
         self.use_foot_normal = bool(use_foot_normal)
+        self.use_command = bool(use_command)
         self._foot_ids: list[int] | None = None
         self.torque_sensor = (
             TorqueSensorModel(self.core_env, self.joint_ids, torque_source, self.torque_noise)
@@ -83,6 +88,7 @@ class PolicyAdapter(ABC):
             + (len(self.joint_ids) if self.use_torque else 0)
             + (self.schema.action_dim if self.use_action else 0)
             + (self.FOOT_NORMAL_DIM if self.use_foot_normal else 0)
+            + (self.COMMAND_INPUT_DIM if self.use_command else 0)
         )
 
     def input_config(self) -> dict:
@@ -94,6 +100,7 @@ class PolicyAdapter(ABC):
             "torque_noise": self.torque_noise.to_dict(),
             "action_input": self.use_action,
             "foot_normal_input": self.use_foot_normal,
+            "command_input": self.use_command,
         }
 
     def _last_action(self) -> torch.Tensor:
@@ -143,6 +150,12 @@ class PolicyAdapter(ABC):
             normals.append(self._rotate_inverse(root_quat, world))
         return torch.cat(normals, dim=-1)
 
+    def _velocity_command(self) -> torch.Tensor:
+        manager = getattr(self.core_env, "command_manager", None)
+        if manager is None or not hasattr(manager, "get_command"):
+            raise RuntimeError("Environment does not expose command_manager.get_command for --command-input")
+        return manager.get_command("base_velocity")
+
     def estimator_input(self) -> torch.Tensor:
         # Deliberately use the simulator-provided joint velocity. There is no
         # finite-difference, encoder quantization, EMA, or hardware-noise path.
@@ -152,7 +165,7 @@ class PolicyAdapter(ABC):
             (joint_pos.index_select(1, ids), joint_vel.index_select(1, ids)), dim=-1
         )
         # Optional channels are appended after the joints in a fixed order
-        # (IMU, torque, action), so the joint block keeps its indices in every arm.
+        # (IMU, torque, action, foot_normal, command), so the joint block keeps its indices in every arm.
         extras: list[torch.Tensor] = []
         if self.use_imu:
             sensors = self.core_env.get_distillation_sensor_state()
@@ -167,6 +180,11 @@ class PolicyAdapter(ABC):
             extras.append(self._last_action().to(joints.dtype))
         if self.use_foot_normal:
             extras.append(self._foot_normals().to(joints.dtype))
+        if self.use_command:
+            # Command-conditioned students imitating a velocity-commanded teacher
+            # must receive the commanded (vx, vy, wz); otherwise the target is not
+            # even a function of the input history.
+            extras.append(self._velocity_command().to(joints.dtype))
         if not extras:
             return joints
         return torch.cat((joints, *extras), dim=-1)
@@ -295,6 +313,7 @@ def make_policy_adapter(
     torque_noise: TorqueNoiseCfg | None = None,
     use_action: bool = False,
     use_foot_normal: bool = False,
+    use_command: bool = False,
 ) -> PolicyAdapter:
     """Build the adapter for ``kind``.
 
@@ -302,12 +321,14 @@ def make_policy_adapter(
     joint encoders and nothing else.
     Setting it adds the six inertial channels to the estimator's *input* only --
     the target, the injection indices and the policy observation are untouched.
-    ``use_torque`` appends the joint-torque channel (estimator/torque.py) and
-    ``use_action`` the last action, both on the input side only.
+    ``use_torque`` appends the joint-torque channel (estimator/torque.py),
+    ``use_action`` the last action, and ``use_command`` the velocity command
+    (required for command-conditioned distillation students), all on the input side only.
     """
     options = dict(
         use_torque=use_torque, torque_source=torque_source,
         torque_noise=torque_noise, use_action=use_action, use_foot_normal=use_foot_normal,
+        use_command=use_command,
     )
     kind = kind.lower()
     if kind == "amp":

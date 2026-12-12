@@ -17,6 +17,7 @@ import argparse
 from datetime import datetime
 import hashlib
 import json
+import os
 from pathlib import Path
 import sys
 import time
@@ -43,7 +44,7 @@ parser.add_argument(
     "--torque_input", "--torque-input", dest="torque_input", action="store_true",
     help="Append the joint-torque (motor-current proxy) channel to the estimator input",
 )
-parser.add_argument("--torque_source", "--torque-source", dest="torque_source", choices=("pd", "solver"), default="pd")
+parser.add_argument("--torque_source", "--torque-source", dest="torque_source", choices=("pd", "solver", "pd_now"), default="pd")
 parser.add_argument(
     "--torque_noise", "--torque-noise", dest="torque_noise", choices=("none", "low", "default", "high"), default="default",
     help="Torque sensor model preset (estimator/torque.py); only used with --torque-input",
@@ -56,7 +57,19 @@ parser.add_argument(
     "--foot-normal-input", dest="foot_normal_input", action="store_true",
     help="Append each sole's normal in the pelvis frame (leg forward kinematics) to the estimator input",
 )
-parser.add_argument("--est_type", "--estimator", dest="estimator", choices=("LSTM", "TCN", "MLP", "HISTORY_MLP"), default="LSTM")
+parser.add_argument(
+    "--imu-input", dest="imu_input", action="store_true",
+    help="Append the IMU channels (base gyro and projected gravity) to the input (the all-sensor student arm)",
+)
+parser.add_argument(
+    "--student", dest="student", action="store_true",
+    help="Distillation baseline: the network outputs the action and is regressed on the teacher action (estimator/student.py)",
+)
+parser.add_argument(
+    "--command-input", dest="command_input", action="store_true",
+    help="Append the velocity command (vx, vy, wz) to the input (enabled automatically for --student on ppo_walk)",
+)
+parser.add_argument("--est_type", "--estimator", dest="estimator", choices=("LSTM", "TCN", "MLP", "HISTORY_MLP", "MODULAR"), default="LSTM")
 parser.add_argument(
     "--window", type=int, default=25,
     help="History window (default: 25 for every task)",
@@ -111,6 +124,10 @@ parser.add_argument(
 )
 parser.add_argument("--num_envs", "--num-envs", dest="num_envs", type=int, default=256)
 parser.add_argument("--seed", type=int, default=42)
+parser.add_argument(
+    "--init-estimator", dest="init_estimator", default=None,
+    help="Warm start: load the weights of this JOSE estimator checkpoint (same input set and architecture) before phase 2",
+)
 parser.add_argument("--output_dir", "--output-dir", dest="output_dir", default="logs/jose_g1/estimators")
 parser.add_argument("--run-name", default=None, help="Explicit output subdirectory name")
 AppLauncher.add_app_launcher_args(parser)
@@ -167,6 +184,7 @@ def main(env_cfg, agent_cfg):
         args_cli.device,
         seed=args_cli.seed,
     )
+    use_command = args_cli.command_input or (args_cli.student and args_cli.adapter == "ppo_walk")
     adapter = make_policy_adapter(
         args_cli.adapter, env, args_cli.joint_preset,
         use_torque=args_cli.torque_input,
@@ -174,16 +192,32 @@ def main(env_cfg, agent_cfg):
         torque_noise=torque_noise_preset(args_cli.torque_noise),
         use_action=args_cli.action_input,
         use_foot_normal=args_cli.foot_normal_input,
+        use_imu=args_cli.imu_input,
+        use_command=use_command,
     )
-    input_tag = (
+    if args_cli.student:
+        from jose.estimator.student import make_student, use_teacher_actions
+        adapter = make_student(adapter)
+    input_tag = ("student_" if args_cli.student else "") + (
         "enc" + ("+tau" if args_cli.torque_input else "") + ("+act" if args_cli.action_input else "")
-        + ("+fn" if args_cli.foot_normal_input else "")
+        + ("+fn" if args_cli.foot_normal_input else "") + ("+imu" if args_cli.imu_input else "")
+        + ("+cmd" if use_command else "")
     )
     window = 1 if args_cli.estimator == "MLP" else args_cli.window
     estimator = build_estimator(
         args_cli.estimator, adapter.input_dim, adapter.schema.estimator_target_dim,
         args_cli.hidden_size, args_cli.num_layers, tuple(args_cli.tcn_channels), window,
     )
+    if args_cli.init_estimator:
+        from jose.estimator.pipeline import load_estimator as _load_init
+
+        _init, _init_payload = _load_init(args_cli.init_estimator, "cpu")
+        if _init_payload["model_config"]["input_dim"] != adapter.input_dim:
+            raise ValueError("--init-estimator input dimension does not match this run's estimator input")
+        estimator.load_state_dict(_init.state_dict())
+        print(f"  warm start from {args_cli.init_estimator}", flush=True)
+        estimator.keep_normalization = True
+        estimator.to(env.unwrapped.device)  # phase 1 now rolls it out on-policy
     default_run_name = (
         f"{args_cli.task}_{args_cli.estimator}_w{window}_{args_cli.joint_preset}_{input_tag}_seed{args_cli.seed}_"
         f"{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}"
@@ -230,6 +264,9 @@ def main(env_cfg, agent_cfg):
         "max_dataset_size": args_cli.max_dataset_size,
         "dagger_max_samples_per_round": args_cli.max_dataset_size,
         "dataset_aggregation": "uniform_random_subsample_after_each_round",
+        "student": args_cli.student,
+        "init_estimator": args_cli.init_estimator,
+        "gt_warmup": int(os.environ.get("JOSE_GT_WARMUP", "0") or 0),
         "eval_episodes": args_cli.eval_episodes,
         "max_episode_steps": args_cli.max_episode_steps,
         "eval_seed_offset": args_cli.eval_seed_offset,
@@ -261,6 +298,11 @@ def main(env_cfg, agent_cfg):
             teacher_agent,
             args_cli.collect_steps,
             window,
+            # Warm start: the initial data is collected on-policy by the loaded
+            # estimator, so the first fit does not overwrite what DAgger taught it
+            # with teacher-only states.
+            estimator if args_cli.init_estimator else None,
+            args_cli.dagger_est_ratio if args_cli.init_estimator else 0.0,
             action_noise=noise,
             max_samples=initial_sample_cap,
             store_policy_obs=args_cli.action_loss_weight > 0.0,
@@ -277,6 +319,8 @@ def main(env_cfg, agent_cfg):
             duration_s=round(collection_duration, 3),
         )
     assert dataset is not None
+    if args_cli.student:
+        use_teacher_actions(dataset)
     config["dataset"] = {
         "initial_samples": len(dataset.targets),
         "history_shape": list(dataset.histories.shape[1:]),
@@ -284,7 +328,7 @@ def main(env_cfg, agent_cfg):
         "frame_dim": dataset.frames.shape[-1],
         "teacher_action_dim": dataset.teacher_actions.shape[-1],
         "dtype": str(dataset.histories.dtype),
-        "bytes": sum(value.numel() * value.element_size() for value in dataset.__dict__.values()),
+        "bytes": sum(value.numel() * value.element_size() for value in dataset.__dict__.values() if value is not None),
     }
     config_path.write_text(json.dumps(config, indent=2), encoding="utf-8")
     log_event("phase2/start", samples=len(dataset.targets), epochs=args_cli.epochs)
@@ -330,7 +374,11 @@ def main(env_cfg, agent_cfg):
             teacher_policy, ppo_walk_history_target_indices(), ppo_walk_target_scales(), args_cli.action_loss_weight,
         )
         print(f"  action_loss_weight={args_cli.action_loss_weight}")
-    training = train_estimator(
+    if args_cli.epochs <= 0 and args_cli.init_estimator:
+        # Warm start without a phase-2 refit: round 0 evaluates the loaded estimator.
+        training = {"best_validation_mse": float("nan"), "epochs": [], "gradient_steps": 0}
+    else:
+      training = train_estimator(
         estimator, dataset, args_cli.estimator, args_cli.epochs, args_cli.batch_size,
         args_cli.lr, args_cli.device, epoch_logger, seed=args_cli.seed, target_weights=target_weights,
         action_loss=action_loss,
@@ -338,6 +386,29 @@ def main(env_cfg, agent_cfg):
     epoch_offset += args_cli.epochs
     # Counts optimizer steps, not epochs.
     cumulative_gradient_steps = training["gradient_steps"]
+    # Round-0 fit (before any DAgger data): held-out per-channel residuals for the probe analysis.
+    _res = training.pop("_validation_residuals", None)
+    _vids = training.pop("_validation_ids", None)
+    if _res is not None:
+        import numpy as _np
+
+        output.mkdir(parents=True, exist_ok=True)
+        _names = list(adapter.schema.estimator_target_names) if not args_cli.student else None
+        _std = estimator.output_std.detach().float().cpu()
+        _np.savez_compressed(
+            output / "round0_fit_residuals.npz",
+            residuals_normalized=_res.numpy(), residuals=(_res * _std).numpy(),
+            validation_ids=_vids.numpy(), output_std=_std.numpy(),
+            channel_names=_np.array(_names if _names else [f"a{i}" for i in range(_res.shape[1])]),
+        )
+        (output / "round0_fit.json").write_text(json.dumps({
+            "channels": _names,
+            "validation_channel_rmse_normalized": training["validation_channel_rmse"],
+            "validation_channel_rmse": (_res * _std).square().mean(dim=0).sqrt().tolist(),
+            "best_validation_mse": training["best_validation_mse"],
+            "samples": len(dataset.targets), "validation_samples": int(_res.shape[0]),
+        }, indent=2))
+        torch.save({"model_state_dict": estimator.state_dict()}, output / "round0_fit_state.pt")
     log_event("phase2/complete", best_validation_mse=training["best_validation_mse"])
     locomotion = uses_locomotion_eval(adapter)
 
@@ -449,6 +520,8 @@ def main(env_cfg, agent_cfg):
             duration_s=round(collection_duration, 3),
         )
         dataset = dataset.append(new_data, args_cli.max_dataset_size)
+        if args_cli.student:
+            use_teacher_actions(dataset)
         log_event("dagger/dataset", round=round_index, samples=len(dataset.targets))
         round_epoch_offset = epoch_offset
 
@@ -474,6 +547,8 @@ def main(env_cfg, agent_cfg):
             target_weights=target_weights,
             action_loss=action_loss,
         )
+        training.pop("_validation_residuals", None)
+        training.pop("_validation_ids", None)
         epoch_offset += args_cli.dagger_epochs
         cumulative_gradient_steps += training["gradient_steps"]
         closed_loop = evaluate(round_index)
@@ -526,6 +601,8 @@ def main(env_cfg, agent_cfg):
         estimator_ratio=1.0,
         max_samples=10000,
     )
+    if args_cli.student:
+        use_teacher_actions(evaluation_data)
     metrics = evaluate_predictions(
         estimator,
         evaluation_data,

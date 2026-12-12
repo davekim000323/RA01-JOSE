@@ -267,6 +267,31 @@ class HistoryBuffer:
         self.values[done] = 0.0
 
 
+def gt_warmup_steps() -> int:
+    """Ground-truth warm-up length (the original JOSE recipe), opt-in.
+
+    With ``JOSE_GT_WARMUP=W`` (e.g. 25, the window length) the teacher acts on the
+    true state for the first ``W`` steps of every episode while the zero-filled
+    history fills, both in DAgger rollouts and in closed-loop evaluation. The
+    default 0 keeps the previous behaviour (estimate used from step 0).
+    """
+    return max(0, int(os.environ.get("JOSE_GT_WARMUP", "0") or 0))
+
+
+def warmup_action(adapter, teacher_agent, observations, estimate, target, live):
+    """Action with the ground-truth warm-up applied to environments not yet live.
+
+    For the JOSE estimator the true state is injected; for the student baseline
+    (whose output is the action itself) the teacher acts on the true observation.
+    """
+    if getattr(adapter, "is_student", False):
+        student = adapter.action(teacher_agent, adapter.inject_estimate(observations, estimate))
+        teacher = adapter.action(teacher_agent, observations)
+        return torch.where(live[:, None], student, teacher)
+    mixed = torch.where(live[:, None], estimate, target)
+    return adapter.action(teacher_agent, adapter.inject_estimate(observations, mixed))
+
+
 @torch.no_grad()
 def collect_rollout(
     env,
@@ -296,6 +321,7 @@ def collect_rollout(
     if estimator is not None:
         estimator.eval()
     teacher_agent.enable_training_mode(False, apply_to_models=True)
+    warmup = gt_warmup_steps()
     samples_per_step = observations.shape[0]
     if max_samples is not None:
         samples_per_step = max(1, min(observations.shape[0], max_samples // max(steps, 1)))
@@ -309,6 +335,8 @@ def collect_rollout(
         if estimator is not None and estimator_ratio > 0.0:
             estimate = estimator.predict(frame if estimator.__class__.__name__.startswith("MLP") else sequence)
             use_estimator = torch.rand(observations.shape[0], device=observations.device) < estimator_ratio
+            if warmup:
+                use_estimator = use_estimator & (lengths >= warmup)
             estimated_obs = adapter.inject_estimate(observations, estimate)
             estimator_action = adapter.action(teacher_agent, estimated_obs)
             action = torch.where(use_estimator[:, None], estimator_action, teacher_action)
@@ -420,6 +448,7 @@ def evaluate_estimator_closed_loop(
     metrics = MetricAccumulator()
     previous_action = torch.zeros((observations.shape[0], adapter.schema.action_dim), device=observations.device)
     failure = _FailureTrace(observations.shape[0], failure_window, adapter.schema, observations.device) if failure_window > 0 else None
+    warmup = gt_warmup_steps()
     max_steps = max_episode_steps * max(1, (episodes + observations.shape[0] - 1) // observations.shape[0] + 1)
     for _ in range(max_steps):
         frame = adapter.estimator_input()
@@ -427,16 +456,30 @@ def evaluate_estimator_closed_loop(
         sequence = history.push(frame)
         model_input = frame if estimator_type.upper() == "MLP" else sequence
         estimate = estimator.predict(model_input)
-        squared_error += (estimate - target).double().square().sum(dim=0).cpu()
-        sample_count += target.shape[0]
-        tilt = gravity_tilt_error_deg(estimate, target, adapter.schema)
-        if tilt is not None:
-            tilt_error_sum += float(tilt.double().sum())
-            tilt_error_sq_sum += float(tilt.double().square().sum())
+        if warmup:
+            # Error statistics over post-warm-up steps only; during warm-up the
+            # teacher is driven by the true state.
+            live = lengths >= warmup
+            squared_error += ((estimate - target)[live]).double().square().sum(dim=0).cpu()
+            sample_count += int(live.sum())
+            tilt = gravity_tilt_error_deg(estimate, target, adapter.schema)
+            if tilt is not None:
+                tilt_error_sum += float(tilt[live].double().sum())
+                tilt_error_sq_sum += float(tilt[live].double().square().sum())
+        else:
+            squared_error += (estimate - target).double().square().sum(dim=0).cpu()
+            sample_count += target.shape[0]
+            tilt = gravity_tilt_error_deg(estimate, target, adapter.schema)
+            if tilt is not None:
+                tilt_error_sum += float(tilt.double().sum())
+                tilt_error_sq_sum += float(tilt.double().square().sum())
         if failure is not None:
             command_term = getattr(getattr(adapter.core_env, "command_manager", None), "get_command", None)
             failure.push(estimate, target, tilt, command_term("base_velocity") if command_term else None)
-        action = adapter.action(teacher_agent, adapter.inject_estimate(observations, estimate))
+        if warmup:
+            action = warmup_action(adapter, teacher_agent, observations, estimate, target, lengths >= warmup)
+        else:
+            action = adapter.action(teacher_agent, adapter.inject_estimate(observations, estimate))
         driving_observations = observations
         observations, rewards, terminated, truncated, _ = env.step(action)
         returns += rewards.flatten()
@@ -570,12 +613,16 @@ def evaluate_locomotion_grid(
         sequence = history.push(frame)
         model_input = frame if estimator_type.upper() == "MLP" else sequence
         estimate = estimator.predict(model_input)
-        squared_error += (estimate - target).double().square().sum(dim=0).cpu()
-        sample_count += target.shape[0]
+        warmup = gt_warmup_steps()
+        live = (unwrapped.episode_length_buf >= warmup) if warmup else torch.ones(target.shape[0], dtype=torch.bool, device=target.device)
+        squared_error += ((estimate - target)[live]).double().square().sum(dim=0).cpu()
+        sample_count += int(live.sum())
         tilt = gravity_tilt_error_deg(estimate, target, adapter.schema)
         if tilt is not None:
-            tilt_sums[0] += float(tilt.double().sum())
-            tilt_sums[1] += float(tilt.double().square().sum())
+            tilt_sums[0] += float(tilt[live].double().sum())
+            tilt_sums[1] += float(tilt[live].double().square().sum())
+        if warmup:
+            return warmup_action(adapter, teacher_agent, observations, estimate, target, live)
         return adapter.action(teacher_agent, adapter.inject_estimate(observations, estimate))
 
     def on_step(dones):
@@ -766,7 +813,15 @@ def _fit_model(
             best_loss = validation_loss
             best_state = copy.deepcopy(model.state_dict())
     model.load_state_dict(best_state)
-    return {"best_validation_mse": best_loss, "epochs": history, "gradient_steps": gradient_steps}
+    model.eval()
+    with torch.no_grad():
+        # Held-out residuals of the kept weights, in the fitted (normalized) target units.
+        residuals = (model(inputs[validation_ids].to(device)) - targets[validation_ids].to(device)).float().cpu()
+    return {
+        "best_validation_mse": best_loss, "epochs": history, "gradient_steps": gradient_steps,
+        "validation_channel_rmse": residuals.square().mean(dim=0).sqrt().tolist(),
+        "_validation_residuals": residuals, "_validation_ids": validation_ids,
+    }
 
 
 def train_estimator(
@@ -784,7 +839,10 @@ def train_estimator(
 ) -> dict:
     inputs = dataset.frames if estimator_type.upper() == "MLP" else dataset.histories
     estimator.to(inputs.device)
-    estimator.set_normalization(inputs, dataset.targets)
+    if not getattr(estimator, "keep_normalization", False):
+        # Warm-started estimators keep the loaded statistics so fine-tuning starts
+        # from the same function instead of a re-normalized one.
+        estimator.set_normalization(inputs, dataset.targets)
     normalized_targets = estimator.normalized_targets(dataset.targets)
     return _fit_model(
         estimator, inputs, normalized_targets, epochs, batch_size, learning_rate, device,
@@ -911,6 +969,7 @@ def save_jose_checkpoint(
         "torque_noise": adapter.torque_noise.to_dict() if hasattr(adapter, "torque_noise") else None,
         "action_input": getattr(adapter, "use_action", False),
         "foot_normal_input": getattr(adapter, "use_foot_normal", False),
+        "command_input": getattr(adapter, "use_command", False),
         "velocity_source": "sim_joint_velocity",
         "window": window,
         "model_config": model.config() if hasattr(model, "config") else {"type": model.__class__.__name__},
@@ -965,4 +1024,5 @@ def adapter_input_options(payload: dict) -> dict:
         "torque_noise": TorqueNoiseCfg(**noise),
         "use_action": bool(payload.get("action_input", False)),
         "use_foot_normal": bool(payload.get("foot_normal_input", False)),
+        "use_command": bool(payload.get("command_input", False)),
     }
